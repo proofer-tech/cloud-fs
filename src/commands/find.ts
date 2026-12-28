@@ -160,7 +160,11 @@ async function forfiles(call: Invocation): Promise<number> {
     );
     // forfiles 는 첫 명령의 출력 앞에 빈 줄을 한 번 낸다.
     if (hits === 1 && call.dialect === "cmd") call.stdout.write("\n");
-    if ((await call.run(argv)) !== 0) status = 1;
+    // cmd 의 echo 는 인자를 그대로 잇는다. `/c` 에서 나눈 단어를 여기서 한 덩어리로 만든다.
+    const head = template[0]?.toLowerCase();
+    const at = head === "if" || echo ? template.findIndex((word) => /^echo[.(]?$/i.test(word)) : -1;
+    const run = at >= 0 && argv.length > at + 2 ? [...argv.slice(0, at + 1), argv.slice(at + 1).join(" ")] : argv;
+    if ((await call.run(run)) !== 0) status = 1;
   }
   if (json) writeJson(call, found);
   else if (hits === 0) {

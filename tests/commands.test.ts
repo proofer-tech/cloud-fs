@@ -237,3 +237,20 @@ test("cmd: 괄호 블록과 if else", async () => {
     assert.equal(result.out, "", bad);
   }
 });
+
+test("cmd echo: 명령줄의 공백을 그대로 낸다", async () => {
+  const { out } = setup();
+  for (const [command, expected] of [
+    ["echo a   b", "a   b\n"],
+    ["echo hi>f && type f", "hi \n"],
+    ["echo hi>g && echo there>>g& type g", "hi \nthere\n"],
+    ["echo a >h b& type h", "a  b\n"],
+    ["echo hi 2>nul", "hi \n"],
+    ["(echo a ) & echo b  & echo c", "a \nb  \nc\n"],
+    ["if 1==1 echo %NOPE%   b", "%NOPE%   b\n"],
+    ["for %I in (\"x  y\") do @echo %~I  z", "x  y  z\n"],
+    ["echo    ", "ECHO is on.\n"],
+  ] as const) {
+    assert.equal(await out(command, "cmd"), expected, command);
+  }
+});

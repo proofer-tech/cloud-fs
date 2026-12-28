@@ -54,7 +54,7 @@ test("쓰기: 덮어쓰기, 덧붙이기, tee, echo, printf", async () => {
 test("쓰기: cmd", async () => {
   const { out, read, drive } = setup();
   await out('echo {"a": 1} > j.json & echo "q" >> j.json & echo. >> j.json', "cmd");
-  assert.equal(await read("/docs/j.json"), '{"a": 1}\n"q"\n\n');
+  assert.equal(await read("/docs/j.json"), '{"a": 1}  \n"q"  \n \n');
   await out("type nul > empty.txt", "cmd");
   assert.equal(await read("/docs/empty.txt"), "");
   await out("copy nul empty2.txt", "cmd");

@@ -42,6 +42,26 @@ function expectsCommand(words: Word[]): boolean {
   return body >= 0 && expectsCommand(words.slice(body + 1));
 }
 
+/** `echo`, `echo.`, `echo(` 와 뒤를 붙여 쓴 `echo/x`, `echo\x`, `echo..x`. */
+const ECHO = /^echo(?:[.(]?$|[\\/]|\.\.)/i;
+const GLUED_ECHO = /^echo(?:[.(\\/])/i;
+
+/** 명령 이름이 `echo` 인 명령의 단어들인지. `else`, `if 조건`, `for ... do` 뒤의 명령을 본다. */
+function isEcho(words: Word[]): boolean {
+  const head = lowerOf(words[0]);
+  if (head === undefined) return false;
+  if (head === "else") return isEcho(words.slice(1));
+  if (head === "if") {
+    const length = conditionLength(words.slice(1));
+    return length !== undefined && isEcho(words.slice(1 + length));
+  }
+  if (head === "for") {
+    const body = words.findIndex((word) => lowerOf(word) === "do");
+    return body >= 0 && isEcho(words.slice(body + 1));
+  }
+  return ECHO.test(head);
+}
+
 function tokenize(source: string): Token[] {
   const tokens: Token[] = [];
   let word: Word | undefined;
@@ -76,15 +96,25 @@ function tokenize(source: string): Token[] {
     tokens.push({ type: "op", op, ...(fd === undefined ? {} : { fd }) });
     i += length;
   };
-  /** 지금 명령의 단어들. */
-  const current = (): Word[] => {
+  const redirected = (at: number) => {
+    const token = tokens[at];
+    return token?.type === "op" && /^[<>]/.test(token.op);
+  };
+  /** 지금 명령의 단어들. `targets` 가 false 면 리다이렉트 대상을 뺀다. */
+  const current = (targets = true): Word[] => {
     const words: Word[] = [];
     for (let at = tokens.length - 1; at >= 0; at--) {
       const token = tokens[at]!;
-      if (token.type === "word") words.unshift(token.word);
-      else if (!/^[<>]/.test(token.op)) break;
+      if (token.type === "word") {
+        if (targets || !redirected(at - 1)) words.unshift(token.word);
+      } else if (!/^[<>]/.test(token.op)) break;
     }
     return words;
+  };
+  const variablePart = (name: string) => {
+    // `echo` 의 인자는 변수 값을 공백에서 나누지 않는다.
+    const whole = quoted || (!redirected(tokens.length - 1) && isEcho(current(false)));
+    (word ??= []).push({ kind: "var", name, quoted: whole });
   };
   /** 명령 이름이 올 자리인지. 다른 자리의 괄호는 파일 이름이다(`보고서 (1).md`). */
   const atCommand = () => {
@@ -111,10 +141,10 @@ function tokenize(source: string): Token[] {
     const loop = rest && !variable ? (reference?.exec(rest) ?? null) : null;
     if (loop) {
       const modifiers = loop[1] === undefined ? "" : `${loop[1].toLowerCase()}~`;
-      (word ??= []).push({ kind: "var", name: `for:${modifiers}${loop[2]}`, quoted });
+      variablePart(`for:${modifiers}${loop[2]}`);
       i += loop[0].length;
     } else if (variable) {
-      (word ??= []).push({ kind: "var", name: variable[1]!, quoted });
+      variablePart(variable[1]!);
       i += variable[0].length;
     } else if (c === "\n") {
       quoted = false;
@@ -131,7 +161,18 @@ function tokenize(source: string): Token[] {
       text(c);
       i++;
     } else if (c === " " || c === "\t" || c === "\r") {
-      flush();
+      // `echo` 는 구분자 하나를 뺀 나머지 공백을 그대로 낸다. 리다이렉트를 뺀 자리의 공백도 남는다.
+      const target = redirected(tokens.length - 1);
+      const head = word?.[0]?.kind === "text" ? word[0].value : "";
+      // `echo.`, `echo(`, `echo/x` 는 그 글자가 구분자라 첫 공백도 낸다.
+      const glued = !target && GLUED_ECHO.test(head) && isEcho([...current(false), word!]);
+      if (c === "\r" || (target && !word) || !(glued || isEcho(current(false)))) flush();
+      else {
+        if (target || glued) flush();
+        text(c, true);
+        // `2>` 의 숫자는 앞의 공백과 다른 단어여야 한다.
+        if (/^\d[<>]/.test(source.slice(i + 1, i + 3))) flush();
+      }
       i++;
     } else if (c === "^") {
       const next = source[i + 1];

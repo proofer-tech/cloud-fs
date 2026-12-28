@@ -92,7 +92,7 @@ test("cmd for: %~ 경로 조각", async () => {
   assert.equal(await out("for /d %I in (docs\\*) do echo %~nxI", "cmd"), "link\nsub\n");
   assert.equal(await out("for /r docs %I in (*.txt) do echo %~pnxI", "cmd"), "\\docs\\sub\\b.txt\n");
   assert.equal(await out("for /l %I in (3,-1,1) do echo %I", "cmd"), "3\n2\n1\n");
-  assert.equal(await out("for %I in (a,b) do (echo 1%I & echo 2%I)", "cmd"), "1a\n2a\n1b\n2b\n");
+  assert.equal(await out("for %I in (a,b) do (echo 1%I & echo 2%I)", "cmd"), "1a \n2a\n1b \n2b\n");
   assert.equal(await out("for %I in (1 2) do for %J in (x) do echo %I%J", "cmd"), "1x\n2x\n");
   assert.equal(await out("for %I in (docs\\a.md) do type %I", "auto"), "alpha\n");
 });

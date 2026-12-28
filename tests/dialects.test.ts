@@ -116,10 +116,10 @@ test("cmd: /옵션, &, &&, ||, 리다이렉트, nul", async () => {
   const { cmd, content } = setup({ "/d/a.txt": "A\n" });
   assert.equal((await cmd("dir /S /b d")).out, "a.txt /s /b\n");
   assert.equal((await cmd("dir/s/b d")).out, "a.txt /s /b\n");
-  assert.equal((await cmd("echo a & echo b&echo c")).out, "a\nb\nc\n");
-  assert.equal((await cmd("type nofile || echo no && echo yes")).out, "no\nyes\n");
+  assert.equal((await cmd("echo a & echo b&echo c")).out, "a \nb\nc\n");
+  assert.equal((await cmd("type nofile || echo no && echo yes")).out, "no \nyes\n");
   await cmd("echo one> o.txt & echo two>>o.txt & type nul > empty.txt & type nofile 2>nul");
-  assert.equal(await content("/o.txt"), "one\ntwo\n");
+  assert.equal(await content("/o.txt"), "one \ntwo\n");
   assert.equal(await content("/empty.txt"), "");
   const both = await cmd("type nofile > all.txt 2>&1");
   assert.equal(both.stderr, "");

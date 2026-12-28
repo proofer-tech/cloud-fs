@@ -218,10 +218,11 @@ async function printf(call: Invocation): Promise<number> {
 
 /** cmd `echo`. `echo.` 은 빈 줄이다. */
 async function cmdEcho(call: Invocation): Promise<number> {
-  const text = call.args.join(" ");
+  // 해석기가 명령줄의 공백을 인자에 남긴다.
+  const text = call.args.join("");
   if (call.name.length > 4) call.stdout.write(`${text}\n`);
-  else if (text === "") call.stdout.write("ECHO is on.\n");
-  else if (!/^(on|off)$/i.test(text)) call.stdout.write(`${text}\n`);
+  else if (text.trim() === "") call.stdout.write("ECHO is on.\n");
+  else if (!/^(on|off)$/i.test(text.trim())) call.stdout.write(`${text}\n`);
   return 0;
 }
 
