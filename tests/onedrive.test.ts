@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
+import { strToU8, zipSync } from 'fflate';
 
 process.env.TOKEN_SECRET = 'test-secret-test-secret-test-secret';
 process.env.MICROSOFT_CLIENT_ID = 'ms-client';
@@ -14,6 +15,7 @@ const { createServices } = await import('../src/server/services.js');
 const { mountRoutes } = await import('../src/server/mount-routes.js');
 const { MemoryBlobStore } = await import('../src/store/memory.js');
 const { MountStore } = await import('../src/store/mounts.js');
+const { TrashStore } = await import('../src/store/trash.js');
 const { staticMounts, ShellFs } = await import('../src/shell/fs.js');
 const { isVfsError } = await import('../src/vfs/errors.js');
 const { resolvePath } = await import('../src/vfs/path.js');
@@ -58,6 +60,7 @@ class FakeGraph {
   drives = new Map<string, { id: string; name: string; webUrl: string; site?: string }>();
   sites = [{ id: 'site1', name: 'team', displayName: '팀 사이트', path: 'contoso.sharepoint.com:/sites/team' }];
   calls: Call[] = [];
+  driveType = 'personal';
   /** 복사 진행 조회에서 먼저 돌려줄 응답. */
   monitor: unknown[] = [];
   email = 'me@example.com';
@@ -108,7 +111,12 @@ class FakeGraph {
     return this.live(parent).find((i) => i.name === name)!.data.toString();
   }
 
-  private meta(i: Item) {
+  private pathOf(id: string): string {
+    const item = this.items.get(id)!;
+    return item.parent ? `${this.pathOf(item.parent)}/${encodeURIComponent(item.name)}` : `/drives/${item.drive}/root:`;
+  }
+
+  private meta(i: Item, withPath = true) {
     return {
       id: i.id,
       name: i.name,
@@ -118,6 +126,10 @@ class FakeGraph {
       createdDateTime: '2026-01-01T00:00:00Z',
       lastModifiedDateTime: '2026-01-02T00:00:00Z',
       webUrl: `https://web.example/${i.id}`,
+      parentReference: {
+        driveId: i.drive,
+        ...(i.parent ? { id: i.parent, ...(withPath ? { path: this.pathOf(i.parent) } : {}) } : {}),
+      },
       ...(i.remote ? { remoteItem: { id: 'elsewhere' } } : {}),
       ...(i.folder ? { folder: {} } : { file: { hashes: { quickXorHash: 'qx' } } }),
     };
@@ -167,14 +179,32 @@ class FakeGraph {
       const site = this.sites.find((s) => `/sites/${s.path}` === path);
       return site ? json(site) : fail(404, 'itemNotFound');
     }
-    if ((m = /^\/drives\/([^/]+)$/.exec(path))) return json(this.drives.get(decodeURIComponent(m[1]!)) ?? null);
+    if ((m = /^\/drives\/([^/]+)$/.exec(path))) {
+      const drive = this.drives.get(decodeURIComponent(m[1]!));
+      return json(drive ? { ...drive, driveType: this.driveType, quota: { used: 10, total: 100 } } : null);
+    }
     if ((m = /^\/drives\/([^/]+)\/root$/.exec(path))) return json(this.meta(this.items.get(`${decodeURIComponent(m[1]!)}-root`)!));
 
     m = /^\/drives\/[^/]+\/items\/([^/:]+)(.*)$/.exec(path);
     if (!m) return fail(400, 'invalidRequest');
     const item = this.items.get(decodeURIComponent(m[1]!));
+    if (item && m[2] === '/restore') {
+      if (!item.deleted) return fail(400, 'invalidRequest');
+      Object.assign(item, { deleted: false, name: body.name, parent: body.parentReference.id });
+      return json(this.meta(item));
+    }
     if (!item || item.deleted) return fail(404, 'itemNotFound');
     let rest = m[2]!;
+    let query: RegExpExecArray | null;
+    if ((query = /^\/search\(q='(.*)'\)$/.exec(rest))) {
+      // 실제 Graph 처럼 경로 없이 돌려준다. 폴더 밖의 것과 다른 드라이브의 것도 섞는다.
+      const wanted = decodeURIComponent(query[1]!).replaceAll("''", "'");
+      const hits = [...this.items.values()].filter(
+        (i) => i.parent && !i.deleted && (i.name.includes(wanted) || i.data.toString().includes(wanted)),
+      );
+      const foreign = { id: 'x', name: 'foreign', parentReference: { driveId: 'other', id: item.id } };
+      return json({ value: [...hits.map((i) => this.meta(i, false)), foreign] });
+    }
 
     // `:/이름/이름` 과 `:/이름:/동작`
     let byPath: RegExpExecArray | null;
@@ -260,8 +290,11 @@ class FakeGraph {
   }
 }
 
-const adapter = (graph: FakeGraph, root = { driveId: 'd1', folderId: 'd1-root', name: 'OneDrive' }) =>
-  new OneDriveAdapter({ root, accessToken: async () => 'at', fetch: graph.fetch, sleep: async () => {} });
+const adapter = (
+  graph: FakeGraph,
+  root = { driveId: 'd1', folderId: 'd1-root', name: 'OneDrive' },
+  trash = new TrashStore(new MemoryBlobStore()),
+) => new OneDriveAdapter({ root, accessToken: async () => 'at', trash, fetch: graph.fetch, sleep: async () => {} });
 
 test('stat 과 readdir: 경로, 대소문자, NFD 이름, 여러 페이지', async () => {
   const graph = new FakeGraph();
@@ -437,7 +470,7 @@ test('unlink 와 rmdir 은 DELETE(휴지통)만 쓴다', async () => {
 });
 
 test('소스에 영구 삭제와 권한 호출이 없다', async () => {
-  for (const file of ['adapters/onedrive/client.ts', 'adapters/onedrive/index.ts', 'mounts/microsoft.ts']) {
+  for (const file of ['store/trash.ts', 'adapters/onedrive/client.ts', 'adapters/onedrive/index.ts', 'mounts/microsoft.ts']) {
     const source = await readFile(new URL(`../src/${file}`, import.meta.url), 'utf8');
     assert.doesNotMatch(source, /permanentDelete|\/permissions|\/invite|createLink/);
   }
@@ -541,4 +574,122 @@ test('권한을 빼고 동의하면 거절하고, 취소된 토큰은 undefined 
   assert.equal(await provider.refresh('revoked'), undefined);
   assert.equal(await provider.canAccess('at', { driveId: 'd1', folderId: 'd1-root', name: 'x' }), true);
   assert.equal(await provider.canAccess('at', { driveId: 'd1', folderId: 'gone', name: 'x' }), false);
+});
+
+test('지운 것은 기록되고 trash_list 가 마운트 루트 아래의 것만 보여 준다', async () => {
+  const graph = new FakeGraph();
+  const dir = graph.add('프로젝트 A', null);
+  const sub = graph.add('sub', null, dir.id);
+  const a = graph.add('a.txt', 'A', sub.id);
+  graph.add('밖.txt', 'out');
+  const trash = new TrashStore(new MemoryBlobStore());
+  const whole = adapter(graph, undefined, trash);
+  const mounted = adapter(graph, { driveId: 'd1', folderId: dir.id, name: 'OneDrive/프로젝트 A' }, trash);
+
+  await mounted.unlink('/SUB/A.TXT');
+  await mounted.rmdir('/sub');
+  await whole.unlink('/밖.txt');
+
+  const listed = await mounted.trash_list();
+  assert.deepEqual(listed.map((e) => e.originalPath), ['/sub', '/sub/a.txt']);
+  assert.equal(listed[1]!.id, a.id);
+  assert.equal(listed[1]!.name, 'a.txt');
+  assert.ok(listed[1]!.trashedAt);
+  assert.deepEqual((await whole.trash_list()).map((e) => e.originalPath), ['/밖.txt', '/프로젝트 A/sub', '/프로젝트 A/sub/a.txt']);
+
+  // 상위 폴더가 휴지통에 있으면 되돌리지 않는다.
+  await assert.rejects(mounted.restore(a.id), code('ENOENT'));
+  await mounted.restore(sub.id);
+  assert.equal((await mounted.restore(a.id)).name, 'a.txt');
+  assert.equal(text(await mounted.read('/sub/a.txt')), 'A');
+  assert.deepEqual(await mounted.trash_list(), []);
+  await assert.rejects(mounted.restore(a.id), code('ENOENT'));
+  // 마운트 밖의 기록은 id 를 알아도 되돌리지 않는다.
+  await assert.rejects(mounted.restore((await whole.trash_list())[0]!.id), code('ENOENT'));
+});
+
+test('replace 로 밀려난 파일은 원래 이름으로 기록되고 복원된다', async () => {
+  const graph = new FakeGraph();
+  graph.add('a', 'A');
+  const old = graph.add('b', 'B');
+  const fs = adapter(graph);
+  await fs.rename('/a', '/b', true);
+  assert.deepEqual((await fs.trash_list()).map((e) => [e.name, e.originalPath]), [['b', '/b']]);
+  await assert.rejects(fs.restore(old.id), code('EEXIST'));
+  await fs.rename('/b', '/c');
+  assert.equal((await fs.restore(old.id)).name, 'b');
+  assert.equal(graph.content('b'), 'B');
+});
+
+test('삭제가 실패하거나 기록하지 못하면 휴지통 기록과 파일이 어긋나지 않는다', async () => {
+  const graph = new FakeGraph();
+  const file = graph.add('a', 'A');
+  const real = graph.fetch;
+  graph.fetch = async (input, init) => (init?.method === 'DELETE' ? fail(423, 'resourceLocked') : real(input, init));
+  const trash = new TrashStore(new MemoryBlobStore());
+  const fs = adapter(graph, undefined, trash);
+  await assert.rejects(fs.unlink('/a'), code('EACCES'));
+  assert.deepEqual(await fs.trash_list(), []);
+
+  graph.fetch = real;
+  trash.add = async () => {
+    throw new Error('blob down');
+  };
+  await assert.rejects(adapter(graph, undefined, trash).unlink('/a'), /blob down/);
+  assert.equal(file.deleted, false);
+});
+
+test('회사 계정과 SharePoint 의 복원은 ENOTSUP 이고 기록은 남는다', async () => {
+  for (const driveType of ['business', 'documentLibrary']) {
+    const graph = new FakeGraph();
+    graph.driveType = driveType;
+    const file = graph.add('a', 'A');
+    const fs = adapter(graph);
+    await fs.unlink('/a');
+    await assert.rejects(fs.restore(file.id), code('ENOTSUP'));
+    assert.equal((await fs.trash_list()).length, 1);
+    assert.ok(!graph.calls.some((c) => c.url.pathname.endsWith('/restore')));
+  }
+});
+
+test('search 는 폴더 아래의 것만 경로와 함께 준다', async () => {
+  const graph = new FakeGraph();
+  const dir = graph.add('d', null);
+  const sub = graph.add('sub', null, dir.id);
+  graph.add('안.txt', "it's here", sub.id);
+  graph.add('밖.txt', "it's here");
+  const fs = adapter(graph);
+  assert.deepEqual((await fs.search('/d', "it's")).map((h) => h.path), ['/d/sub/안.txt']);
+  assert.deepEqual((await fs.search('/', "it's")).map((h) => h.path).sort(), ['/d/sub/안.txt', '/밖.txt']);
+  await assert.rejects(fs.search('/', ' '), code('EINVAL'));
+  await assert.rejects(fs.search('/밖.txt', 'x'), code('ENOTDIR'));
+});
+
+test('quota, url, export, text', async () => {
+  const graph = new FakeGraph();
+  const file = graph.add('a.txt', 'A');
+  const docx = zipSync({ 'word/document.xml': strToU8('<w:document><w:p><w:r><w:t>본문</w:t></w:r></w:p></w:document>') });
+  graph.add('a.docx', '').data = Buffer.from(docx);
+  const fs = adapter(graph);
+  assert.deepEqual(await fs.quota(), { used: 10, total: 100 });
+  assert.equal(await fs.url('/a.txt'), `https://web.example/${file.id}`);
+  await assert.rejects(fs.export('/a.txt', 'pdf'), code('EINVAL'));
+  assert.equal((await fs.text('/a.docx')).text, '본문');
+  await assert.rejects(fs.text('/a.txt'), code('EINVAL'));
+});
+
+test('upload_url 은 업로드 세션 주소와 필요한 헤더를 준다', async () => {
+  const graph = new FakeGraph();
+  graph.add('a.txt', 'A');
+  const fs = adapter(graph);
+  const made = await fs.upload_url('/new.bin', 3);
+  assert.deepEqual(made.headers, { 'content-range': 'bytes 0-2/3' });
+  await graph.fetch(made.url, { method: made.method, headers: made.headers, body: bytes('xyz') });
+  assert.equal(graph.content('new.bin'), 'xyz');
+  const replaced = await fs.upload_url('/a.txt');
+  assert.equal(replaced.headers, undefined);
+  assert.match(replaced.note!, /Content-Range/);
+  await assert.rejects(fs.upload_url('/a.txt', 0), code('EINVAL'));
+  await assert.rejects(fs.upload_url('/a.txt', -1), code('EINVAL'));
+  await assert.rejects(fs.upload_url('/', 1), code('EISDIR'));
 });

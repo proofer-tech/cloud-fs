@@ -10,15 +10,16 @@ import { TeamService } from "../mounts/teams.js";
 import type { BlobStore } from "../store/blob.js";
 import { MountStore } from "../store/mounts.js";
 import { TeamStore } from "../store/teams.js";
+import { TrashStore } from "../store/trash.js";
 import { VercelBlobStore } from "../store/vercel.js";
-
-/** 어댑터는 만들어지는 대로 여기 더한다. */
-const adapters: Adapters = {
-  onedrive: ({ root, accessToken }) => new OneDriveAdapter({ root, accessToken }),
-};
 
 export function createServices(blobs: BlobStore) {
   const teams = new TeamStore(blobs);
+  const trash = new TrashStore(blobs);
+  // 어댑터는 만들어지는 대로 여기 더한다.
+  const adapters: Adapters = {
+    onedrive: ({ root, accessToken }) => new OneDriveAdapter({ root, accessToken, trash }),
+  };
   const deps: MountDeps = {
     mounts: new MountStore(blobs),
     teams,

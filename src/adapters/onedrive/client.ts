@@ -26,7 +26,9 @@ export interface DriveItem {
   /** OneNote 전자필기장처럼 파일도 폴더도 아닌 항목. */
   package?: object;
   /** 다른 드라이브의 공유 폴더를 가리키는 바로가기. */
-  remoteItem?: object;
+  remoteItem?: { webUrl?: string };
+  /** 드라이브 루트에는 path 가 없다. */
+  parentReference?: { driveId?: string; id?: string; path?: string };
 }
 
 export class GraphError extends Error {

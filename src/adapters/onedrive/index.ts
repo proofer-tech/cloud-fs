@@ -1,21 +1,42 @@
 // 원드라이브, SharePoint 문서 라이브러리 어댑터. `어댑터/원드라이브.md` 구현표를 따른다.
 // 마운트 하나에 인스턴스 하나이고 요청마다 새로 만든다.
 
+import { extract, extractKind } from "../../extract/extract.js";
 import type { MountRoot } from "../../store/mounts.js";
+import type { TrashStore } from "../../store/trash.js";
 import { VfsError, type Errno } from "../../vfs/errors.js";
 import { checkNewName, copyName, nfc } from "../../vfs/names.js";
-import type { OptionalOps, RequiredOps, Stat, WriteResult } from "../../vfs/ops.js";
+import type {
+  OptionalOps,
+  Quota,
+  RequiredOps,
+  SearchHit,
+  ServiceOps,
+  Stat,
+  TextResult,
+  TrashEntry,
+  UploadTarget,
+  WriteResult,
+} from "../../vfs/ops.js";
 import { CHUNK, GraphClient, GraphError, itemPath, SIMPLE_UPLOAD_LIMIT, UNUSABLE, type DriveItem } from "./client.js";
 
 export interface OneDriveOptions {
   root: MountRoot;
   accessToken(): Promise<string>;
+  /** 지운 것의 기록. */
+  trash: TrashStore;
   fetch?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
 }
 
 /** 서버 쪽 복사를 기다리는 한도. */
 const COPY_WAIT_MS = 50_000;
+
+/** 업로드 세션에 PUT 한 번으로 보낼 수 있는 한도. */
+const MAX_PUT = 60 * 1024 * 1024;
+
+/** 부모를 거슬러 올라갈 때 한꺼번에 보내는 요청 수. */
+const PARENT_BATCH = 20;
 
 const CONFLICT = "@microsoft.graph.conflictBehavior";
 
@@ -24,6 +45,23 @@ const join = (parts: string[]) => "/" + parts.join("/");
 const fold = (name: string) => nfc(name).toLowerCase();
 /** 내용이 바뀔 때만 달라지는 cTag 를 판으로 쓴다. 이름 바꾸기는 쓰기 충돌이 아니다. */
 const versionOf = (item: DriveItem) => item.cTag ?? item.eTag ?? "";
+
+const decoded = (path: string) => {
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return path;
+  }
+};
+
+/** 드라이브 루트부터의 경로. 드라이브 루트는 빈 문자열이다. */
+function drivePath(item: DriveItem): string {
+  const parent = item.parentReference?.path;
+  if (parent === undefined) return "";
+  return `${decoded(parent.slice(parent.indexOf("root:") + 5))}/${item.name}`;
+}
+
+const inside = (path: string, root: string) => fold(path).startsWith(`${fold(root)}/`);
 
 /** OneDrive 가 받지 않는 이름은 보내기 전에 거절한다. */
 function newName(name: string, path: string): string {
@@ -43,13 +81,14 @@ interface Place {
   found?: DriveItem;
 }
 
-type Implemented = "copy" | "symlink" | "readlink";
+type Implemented = "copy" | "symlink" | "readlink" | "search" | "export" | "trash_list" | "restore" | "quota";
 
-export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implemented> {
+export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implemented>, ServiceOps {
   private readonly graph: GraphClient;
   private readonly driveId: string;
   private readonly rootId: string;
   private readonly sleep: (ms: number) => Promise<void>;
+  private readonly log: TrashStore;
 
   constructor(options: OneDriveOptions) {
     this.graph = new GraphClient(options.accessToken, options.fetch ?? ((input, init) => fetch(input, init)));
@@ -57,6 +96,7 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
     if (!driveId) throw new VfsError("EINVAL", "/", { detail: "the mount has no drive id" });
     this.driveId = driveId;
     this.rootId = folderId ?? "root";
+    this.log = options.trash;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
@@ -77,21 +117,7 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
       if (offset < 0 || (length !== undefined && length < 0)) throw new VfsError("EINVAL", path);
       const item = await this.file(path);
       if (length === 0) return new Uint8Array();
-      const end = length === undefined ? undefined : offset + length;
-      const ranged = offset > 0 || end !== undefined;
-      const headers: Record<string, string> = ranged ? { range: `bytes=${offset}-${end === undefined ? "" : end - 1}` } : {};
-      try {
-        // `/content` 는 미리 인증된 다운로드 주소로 넘긴다. 그 주소에는 토큰을 싣지 않는다.
-        let res = await this.graph.send(`${itemPath(this.driveId, item.id)}/content`, { headers, redirect: "manual" });
-        const location = res.headers.get("location");
-        if (location) res = await this.graph.external(location, { headers });
-        const data = new Uint8Array(await res.arrayBuffer());
-        // Range 를 무시하고 전체를 주면 직접 자른다.
-        return ranged && res.status === 200 ? data.slice(offset, end) : data;
-      } catch (error) {
-        if (error instanceof GraphError && error.status === 416) return new Uint8Array();
-        throw error;
-      }
+      return this.download(item, offset, length);
     });
   }
 
@@ -195,7 +221,7 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
         await this.graph.json("PATCH", itemPath(this.driveId, replaced.id), { name: replaced.name });
         throw error;
       }
-      await this.trash(replaced.id);
+      await this.trash(replaced);
     });
   }
 
@@ -205,7 +231,7 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
       const { found } = await this.place(path);
       if (!found) throw new VfsError("ENOENT", path);
       if (found.folder) throw new VfsError("EISDIR", path);
-      await this.trash(found.id);
+      await this.trash(found);
     });
   }
 
@@ -216,7 +242,7 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
       if (!found) throw new VfsError("ENOENT", path);
       if (!found.folder) throw new VfsError("ENOTDIR", path);
       if ((await this.graph.children(this.driveId, found.id)).length > 0) throw new VfsError("ENOTEMPTY", path);
-      await this.trash(found.id);
+      await this.trash(found);
     });
   }
 
@@ -249,6 +275,163 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
     throw new VfsError("ENOTSUP", path, { detail: "OneDrive has no symbolic links" });
   }
 
+  private async download(item: DriveItem, offset = 0, length?: number): Promise<Uint8Array> {
+    const end = length === undefined ? undefined : offset + length;
+    const ranged = offset > 0 || end !== undefined;
+    const headers: Record<string, string> = ranged ? { range: `bytes=${offset}-${end === undefined ? "" : end - 1}` } : {};
+    try {
+      // `/content` 는 미리 인증된 다운로드 주소로 넘긴다. 그 주소에는 토큰을 싣지 않는다.
+      let res = await this.graph.send(`${itemPath(this.driveId, item.id)}/content`, { headers, redirect: "manual" });
+      const location = res.headers.get("location");
+      if (location) res = await this.graph.external(location, { headers });
+      const data = new Uint8Array(await res.arrayBuffer());
+      // Range 를 무시하고 전체를 주면 직접 자른다.
+      return ranged && res.status === 200 ? data.slice(offset, end) : data;
+    } catch (error) {
+      if (error instanceof GraphError && error.status === 416) return new Uint8Array();
+      throw error;
+    }
+  }
+
+  search(root: string, text: string): Promise<SearchHit[]> {
+    return this.guard(root, async () => {
+      if (text.trim() === "") throw new VfsError("EINVAL", root, { detail: "search text is empty" });
+      const dir = await this.entry(root);
+      this.assertDirectory(dir, root);
+      const query = encodeURIComponent(text.replaceAll("'", "''"));
+      const found = await this.graph.list<DriveItem>(`${itemPath(this.driveId, dir.id)}/search(q='${query}')`);
+      // 다른 드라이브의 공유 항목이 섞여 온다.
+      const mine = found.filter((i) => (i.parentReference?.driveId ?? this.driveId) === this.driveId);
+      const base = split(root).map(nfc);
+      return (await this.locate(mine, dir.id)).map(({ item, parts }) => ({
+        path: join([...base, ...parts]),
+        stat: this.toStat(item),
+      }));
+    });
+  }
+
+  /** 원드라이브에는 네이티브 문서가 없다. 구글에서 일반 파일을 내보낼 때와 같이 거절한다. */
+  export(path: string, _format: string): Promise<Uint8Array> {
+    return this.guard(path, async () => {
+      await this.file(path);
+      throw new VfsError("EINVAL", path, { detail: "OneDrive has no native documents; copy the file as is" });
+    });
+  }
+
+  /** cloud-fs 로 마운트 루트 아래에서 지운 것만 보인다. 최근 것부터다. */
+  trash_list(): Promise<TrashEntry[]> {
+    return this.guard("/", async () => {
+      const { root, records } = await this.records();
+      return records.reverse().map((r) => ({
+        id: r.id,
+        name: r.name,
+        originalPath: r.drivePath.slice(root.length),
+        trashedAt: r.trashedAt,
+      }));
+    });
+  }
+
+  /** Graph 의 restore 는 개인 원드라이브만 된다. */
+  restore(id: string): Promise<Stat> {
+    return this.guard(id, async () => {
+      const { root, records } = await this.records();
+      const record = records.find((r) => r.id === id);
+      if (!record) throw new VfsError("ENOENT", id, { detail: "not in the trash of this mount" });
+      const path = record.drivePath.slice(root.length);
+      const drive = await this.drive();
+      if (drive.driveType !== "personal") {
+        throw new VfsError("ENOTSUP", path, {
+          detail: `cloud-fs cannot restore from work or school drives yet; use the recycle bin on the web${drive.webUrl ? `: ${drive.webUrl}` : ""}`,
+        });
+      }
+      const parent = await this.visible(record.parentId);
+      if (!parent) throw new VfsError("ENOENT", path, { detail: "parent folder is in the trash" });
+      const parentPath = drivePath(parent);
+      if (fold(parentPath) !== fold(root) && !inside(parentPath, root)) {
+        throw new VfsError("ENOENT", path, { detail: "the parent folder has moved out of this mount" });
+      }
+      if (await this.graph.child(this.driveId, parent.id, record.name, path)) throw new VfsError("EEXIST", path);
+      try {
+        // 이름을 함께 보낸다. 덮어쓰며 비켜 둔 항목은 지금 이름이 원래 이름과 다르다.
+        await this.graph.json("POST", `${itemPath(this.driveId, id)}/restore`, {
+          parentReference: { id: parent.id },
+          name: record.name,
+        });
+      } catch (error) {
+        // 휴지통에서 이미 비워졌다.
+        if (error instanceof GraphError && error.status === 404) await this.log.remove(this.driveId, id);
+        throw error;
+      }
+      await this.log.remove(this.driveId, id);
+      return this.toStat(await this.graph.get<DriveItem>(itemPath(this.driveId, id)));
+    });
+  }
+
+  quota(): Promise<Quota> {
+    return this.guard("/", async () => {
+      const { quota } = await this.drive();
+      if (quota?.used === undefined) throw new VfsError("ENOTSUP", "/", { detail: "OneDrive did not report quota" });
+      return { used: quota.used, ...(quota.total ? { total: quota.total } : {}) };
+    });
+  }
+
+  text(path: string): Promise<TextResult> {
+    return this.guard(path, async () => {
+      const item = await this.file(path);
+      const kind = extractKind({ name: item.name, mimeType: item.file?.mimeType ?? "" });
+      if (!kind) throw new VfsError("EINVAL", path, { detail: "only PDF, docx, xlsx, pptx and hwpx text can be extracted" });
+      const data = await this.download(item);
+      try {
+        return await extract(kind, data);
+      } catch (error) {
+        throw new VfsError("EIO", path, { detail: `cannot read this ${kind}: ${(error as Error).message}`, cause: error });
+      }
+    });
+  }
+
+  url(path: string): Promise<string> {
+    return this.guard(path, async () => {
+      const item = await this.entry(path);
+      const link = item.remoteItem?.webUrl ?? item.webUrl;
+      if (!link) throw new VfsError("ENOTSUP", path, { detail: "OneDrive gives no web link for this item" });
+      return link;
+    });
+  }
+
+  /** 업로드 세션 주소. 구글과 달리 PUT 에 Content-Range 가 있어야 한다. */
+  upload_url(path: string, size?: number): Promise<UploadTarget> {
+    return this.guard(path, async () => {
+      if (size !== undefined && !(Number.isSafeInteger(size) && size >= 0)) throw new VfsError("EINVAL", path, { detail: "bad size" });
+      if (size === 0) throw new VfsError("EINVAL", path, { detail: "an upload URL cannot send an empty file; write it instead" });
+      const place = await this.place(path);
+      let endpoint: string;
+      let item: object;
+      let contentType = "application/octet-stream";
+      if (place.found) {
+        this.assertWritable(place.found, path);
+        contentType = place.found.file?.mimeType ?? contentType;
+        endpoint = `${itemPath(this.driveId, place.found.id)}/createUploadSession`;
+        item = { [CONFLICT]: "replace" };
+      } else {
+        const name = newName(place.name, path);
+        endpoint = `${itemPath(this.driveId, place.parent.id)}:/${encodeURIComponent(name)}:/createUploadSession`;
+        item = { name, [CONFLICT]: "fail" };
+      }
+      const { uploadUrl } = await this.graph.json<{ uploadUrl: string }>("POST", endpoint, { item });
+      const single = size !== undefined && size <= MAX_PUT;
+      return {
+        url: uploadUrl,
+        method: "PUT",
+        contentType,
+        ...(single
+          ? { headers: { "content-range": `bytes 0-${size - 1}/${size}` } }
+          : {
+              note: "send Content-Range: bytes <first>-<last>/<total>; split files over 60 MiB into chunks that are multiples of 320 KiB",
+            }),
+      };
+    });
+  }
+
   /** 진행 주소는 끝나면 `completed` 를 주거나 새 항목으로 넘긴다(303). */
   private async finishCopy(monitor: string, path: string): Promise<void> {
     for (let waited = 0, delay = 250; ; waited += delay, delay = Math.min(delay * 2, 5000)) {
@@ -269,9 +452,75 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
     }
   }
 
-  /** 원드라이브와 SharePoint 의 DELETE 는 휴지통으로 보낸다. */
-  private async trash(id: string): Promise<void> {
-    await this.graph.send(itemPath(this.driveId, id), { method: "DELETE" });
+  /**
+   * 원드라이브와 SharePoint 의 DELETE 는 휴지통으로 보낸다. 기록을 먼저 남겨서, 기록하지 못하면
+   * 지우지도 않는다. item 은 지우기 전의 이름과 자리를 담고 있어야 한다.
+   */
+  private async trash(item: DriveItem): Promise<void> {
+    await this.log.add(this.driveId, {
+      id: item.id,
+      name: item.name,
+      parentId: item.parentReference?.id ?? this.rootId,
+      drivePath: drivePath(item),
+      trashedAt: new Date().toISOString(),
+    });
+    try {
+      await this.graph.send(itemPath(this.driveId, item.id), { method: "DELETE" });
+    } catch (error) {
+      await this.log.remove(this.driveId, item.id);
+      throw error;
+    }
+  }
+
+  /** 마운트 루트의 드라이브 안 경로와, 그 아래에서 지운 기록. */
+  private async records() {
+    const root = drivePath(await this.graph.get<DriveItem>(itemPath(this.driveId, this.rootId)));
+    return { root, records: (await this.log.list(this.driveId)).filter((r) => inside(r.drivePath, root)) };
+  }
+
+  private drive() {
+    return this.graph.get<{ driveType?: string; webUrl?: string; quota?: { used?: number; total?: number } }>(
+      `/drives/${encodeURIComponent(this.driveId)}`,
+    );
+  }
+
+  /** 없거나 볼 수 없으면 undefined. */
+  private async visible(id: string): Promise<DriveItem | undefined> {
+    try {
+      return await this.graph.get<DriveItem>(itemPath(this.driveId, id));
+    } catch (error) {
+      if (error instanceof GraphError && (error.status === 404 || error.status === 403)) return undefined;
+      throw error;
+    }
+  }
+
+  /** 검색 결과에는 경로가 없어서 부모를 거슬러 올라가 만든다. rootId 에 닿지 않는 것은 버린다. */
+  private async locate(items: DriveItem[], rootId: string): Promise<{ item: DriveItem; parts: string[] }[]> {
+    const folders = new Map<string, DriveItem | undefined>();
+    let next = items;
+    while (next.length > 0) {
+      const ids = [...new Set(next.flatMap((i) => i.parentReference?.id ?? []))].filter(
+        (id) => id !== rootId && !folders.has(id),
+      );
+      next = [];
+      for (let i = 0; i < ids.length; i += PARENT_BATCH) {
+        const batch = ids.slice(i, i + PARENT_BATCH);
+        const got = await Promise.all(batch.map((id) => this.visible(id)));
+        batch.forEach((id, n) => folders.set(id, got[n]));
+        next.push(...got.filter((f) => f !== undefined));
+      }
+    }
+    return items.flatMap((item) => {
+      const parts: string[] = [];
+      let at: DriveItem | undefined = item;
+      while (at) {
+        parts.unshift(at.name);
+        const parent: string | undefined = at.parentReference?.id;
+        if (parent === rootId) return [{ item, parts }];
+        at = parent === undefined ? undefined : folders.get(parent);
+      }
+      return [];
+    });
   }
 
   private async add(place: Place, bytes: Uint8Array, path: string): Promise<DriveItem> {

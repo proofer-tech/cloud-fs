@@ -116,6 +116,10 @@ export interface UploadTarget {
   url: string;
   method: "PUT";
   contentType: string;
+  /** PUT 에 반드시 실어야 하는 헤더. */
+  headers?: Record<string, string>;
+  /** 한 번의 PUT 으로 끝나지 않을 때의 안내. */
+  note?: string;
 }
 
 /** `cfs text`, `cfs url`, `cfs upload-url` 이 쓰는 연산. 서비스마다 방법이 달라 어댑터가 구현한다. */
