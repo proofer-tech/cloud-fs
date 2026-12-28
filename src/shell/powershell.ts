@@ -1,5 +1,6 @@
 // PowerShell 방언 파서. 백틱이 이스케이프다. 식, 하위 식, 배열과 해시 표는 받지 않는다.
 // `{ }` 스크립트 블록은 풀지 않고 글자 그대로 한 인자로 넘긴다(`Where-Object { $_.Length -gt 0 }`).
+// 해시 표는 `Select-Object`, `Sort-Object` 의 계산 속성만 같은 식으로 넘긴다.
 
 import { ShellSyntaxError, type Script, type Word } from "./ast.js";
 import { literalOf, parseTokens, unsupported, type HeadRule, type Operator, type Token } from "./grammar.js";
@@ -87,6 +88,13 @@ function tokenize(source: string): Token[] {
     }
     i++;
   };
+  /** 계산 속성(`@{N='KB'; E={...}}`)을 받는 명령의 인자인지. */
+  const takesTable = () => {
+    let at = tokens.length;
+    while (at > 0 && tokens[at - 1]!.type !== "op") at--;
+    const head = tokens[at];
+    return head?.type === "word" && /^(select|sort)(-object)?$/i.test(literalOf(head.word) ?? "");
+  };
   const scriptBlock = () => {
     let depth = 0;
     let quote: string | undefined;
@@ -139,6 +147,10 @@ function tokenize(source: string): Token[] {
       i += all.length;
     } else if (c === "(" || c === ")") {
       throw unsupported("( )");
+    } else if (c === "@" && source[i + 1] === "{" && !word && takesTable()) {
+      text("@", true);
+      i++;
+      scriptBlock();
     } else if (c === "@" && !word && /^@[({'"]/.test(source.slice(i))) {
       throw unsupported(source.slice(i, i + 2));
     } else if (c === ",") {

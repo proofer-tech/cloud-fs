@@ -75,6 +75,8 @@ export interface Invocation extends Streams {
   names(): string[];
   /** 등록된 명령을 확장 없이 부른다(`xargs`, `find -exec`). */
   run(argv: string[], streams?: Partial<Streams>): Promise<number>;
+  /** 명령줄 글자를 지금 방언으로 해석해 돌린다(sed 의 `e`). */
+  script(source: string, streams?: Partial<Streams>): Promise<number>;
 }
 
 export class UsageError extends Error {}

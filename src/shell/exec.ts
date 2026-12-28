@@ -87,12 +87,7 @@ export async function exec(source: string, options: ExecOptions, shell: Dialect 
     state.status = failed.exitCode;
   }
 
-  for (const list of script) {
-    await runPipeline(run, list.first, state, streams);
-    for (const { op, pipeline } of list.rest) {
-      if ((op === "&&") === (state.status === 0)) await runPipeline(run, pipeline, state, streams);
-    }
-  }
+  await runScript(run, script, state, streams);
 
   // 리다이렉트로 가려지지 않게 마지막에 붙인다.
   for (const c of run.fs.conflicts) {
@@ -109,6 +104,15 @@ export async function exec(source: string, options: ExecOptions, shell: Dialect 
     dialect,
     driveCwd: Object.fromEntries(state.driveCwd),
   };
+}
+
+async function runScript(run: Run, script: Script, state: ShellState, streams: Streams): Promise<void> {
+  for (const list of script) {
+    await runPipeline(run, list.first, state, streams);
+    for (const { op, pipeline } of list.rest) {
+      if ((op === "&&") === (state.status === 0)) await runPipeline(run, pipeline, state, streams);
+    }
+  }
 }
 
 async function runPipeline(run: Run, pipeline: Pipeline, state: ShellState, streams: Streams): Promise<void> {
@@ -364,6 +368,19 @@ async function invoke(
       run: async (next, override) => {
         if (next.length === 0) return 0;
         return invoke(run, next, copyState(state), { ...streams, ...override });
+      },
+      script: async (source, override) => {
+        const target = { ...streams, ...override };
+        const inner = copyState(state);
+        try {
+          await runScript(run, PARSERS[run.dialect](source), inner, target);
+          return inner.status;
+        } catch (error) {
+          if (!(error instanceof ShellSyntaxError)) throw error;
+          const failed = syntaxError(run.dialect, error.message);
+          target.stderr.write(failed.stderr);
+          return failed.exitCode;
+        }
       },
     };
     return await spec.run(call);

@@ -1,5 +1,5 @@
 // 쓰기: touch, echo, printf, tee, Set-Content, Add-Content, Out-File, New-Item, Write-Output.
-// `>`, `>>` 는 해석기(`shell/exec.ts`)가 한다. `sed -i`, `patch` 는 여기에 없다.
+// `>`, `>>` 는 해석기(`shell/exec.ts`)가 한다. `sed -i`, `patch` 는 `filter.ts` 에 있다.
 
 import { concat, Output } from "../shell/io.js";
 import { getProperty, statObject } from "../shell/objects.js";

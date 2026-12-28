@@ -9,6 +9,8 @@ export interface PsObject {
   view?: string[];
   /** 있으면 표 대신 이 줄로 보인다(`Select-String` 결과). */
   text?: string;
+  /** 속성이 아니라 값 하나인 객체(`Select-Object -ExpandProperty Length` 의 숫자). text 도 함께 둔다. */
+  value?: unknown;
 }
 
 /** PowerShell 처럼 속성 이름은 대소문자를 가리지 않는다. */

@@ -219,7 +219,7 @@ async function measureObject(call: Invocation): Promise<number> {
   const text = objects ? undefined : decoder.decode(call.stdin.read());
   const lines = text === undefined ? [] : text.split(/\r?\n/);
   if (lines.at(-1) === "") lines.pop();
-  const items: unknown[] = objects ? objects.map((o) => (property ? getProperty(o, property) : o)) : lines;
+  const items: unknown[] = objects ? objects.map((o) => (property ? getProperty(o, property) : (o.value ?? o))) : lines;
   const present = items.filter((v) => v !== undefined && v !== null);
   const properties: Record<string, unknown> = {};
 

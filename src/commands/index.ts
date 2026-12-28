@@ -2,11 +2,13 @@
 
 import { CommandRegistry } from "../shell/registry.js";
 import { registerExist } from "./exist.js";
+import { registerFilter } from "./filter.js";
 import { registerFind } from "./find.js";
 import { registerFolder } from "./folder.js";
 import { registerHash } from "./hash.js";
 import { registerList } from "./list.js";
 import { registerLocation } from "./location.js";
+import { registerObject } from "./object.js";
 import { registerRead } from "./read.js";
 import { registerRemove } from "./remove.js";
 import { registerSearch } from "./search.js";
@@ -32,9 +34,16 @@ export function registerChangeCommands(registry: CommandRegistry): void {
   registerRemove(registry);
 }
 
+/** 텍스트 필터, 객체 필터, 제자리 수정 명령(`명령어-목록` 3, 4절). */
+export function registerFilterCommands(registry: CommandRegistry): void {
+  registerFilter(registry);
+  registerObject(registry);
+}
+
 export function createRegistry(): CommandRegistry {
   const registry = new CommandRegistry();
   registerBrowseCommands(registry);
   registerChangeCommands(registry);
+  registerFilterCommands(registry);
   return registry;
 }
