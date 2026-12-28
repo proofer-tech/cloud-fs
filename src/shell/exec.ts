@@ -350,6 +350,7 @@ async function invoke(
       value: (key) => parsed.options.get(key)?.at(-1),
       values: (key) => parsed.options.get(key) ?? [],
       fs: run.fs,
+      home: run.options.home,
       state,
       resolve,
       glob: (arg) => {
@@ -358,6 +359,7 @@ async function invoke(
         const pattern = windows ? arg.replaceAll("\\", "/") : escapeGlob(arg);
         return globText(arg, pattern, { dialect: run.dialect, fs: run.fs, resolve });
       },
+      names: () => run.options.registry.names(run.dialect),
       report: (error, path) => streams.stderr.write(describe(run, error, shown, path).stderr),
       run: async (next, override) => {
         if (next.length === 0) return 0;

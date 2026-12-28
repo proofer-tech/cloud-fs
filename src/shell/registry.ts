@@ -58,6 +58,8 @@ export interface Invocation extends Streams {
   value(key: string): string | undefined;
   values(key: string): string[];
   fs: ShellFs;
+  /** `~` 가 가리키는 기본 마운트 루트. */
+  home?: CfsPath;
   /** 바꾸면 뒤 명령에 이어진다(`cd`). 파이프 안에서는 그 명령에만 남는다. */
   state: ShellState;
   /** 확장이 끝난 인자를 경로로 읽는다. */
@@ -69,6 +71,8 @@ export interface Invocation extends Streams {
   glob(arg: string): Promise<string[]>;
   /** 에러를 방언 문구로 stderr 에 쓴다. 여러 파일 가운데 하나가 실패해도 이어갈 때 쓴다. */
   report(error: unknown, path?: string): void;
+  /** 지금 방언에 등록한 명령 이름. */
+  names(): string[];
   /** 등록된 명령을 확장 없이 부른다(`xargs`, `find -exec`). */
   run(argv: string[], streams?: Partial<Streams>): Promise<number>;
 }
@@ -126,6 +130,11 @@ export class CommandRegistry {
         this.tables[dialect].set(key, spec);
       }
     }
+  }
+
+  /** 그 방언에 등록한 이름. cmd 와 PowerShell 은 소문자다. */
+  names(dialect: Dialect): string[] {
+    return [...this.tables[dialect].keys()];
   }
 
   lookup(name: string, dialect: Dialect): CommandSpec | undefined {

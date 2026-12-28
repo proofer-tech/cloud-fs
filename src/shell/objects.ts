@@ -7,6 +7,8 @@ export interface PsObject {
   properties: Record<string, unknown>;
   /** 화면에 보일 속성. 없으면 전부다(`Select-Object` 결과). */
   view?: string[];
+  /** 있으면 표 대신 이 줄로 보인다(`Select-String` 결과). */
+  text?: string;
 }
 
 /** PowerShell 처럼 속성 이름은 대소문자를 가리지 않는다. */
@@ -59,9 +61,15 @@ const columnsOf = (object: PsObject) => object.view ?? Object.keys(object.proper
 export function formatObjects(objects: readonly PsObject[]): string {
   let out = "";
   for (let start = 0, end = 0; start < objects.length; start = end) {
+    const line = objects[start]!.text;
+    if (line !== undefined) {
+      out += `${line}\n`;
+      end = start + 1;
+      continue;
+    }
     const columns = columnsOf(objects[start]!);
     const same = columns.join("\0");
-    while (end < objects.length && columnsOf(objects[end]!).join("\0") === same) end++;
+    while (end < objects.length && objects[end]!.text === undefined && columnsOf(objects[end]!).join("\0") === same) end++;
     const group = objects.slice(start, end);
     out += columns.length > 4 ? list(group, columns) : table(group, columns);
   }
