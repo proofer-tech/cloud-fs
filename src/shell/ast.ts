@@ -14,6 +14,8 @@ export type Redirect =
 export interface SimpleCommand {
   assignments: { name: string; value: Word }[];
   words: Word[];
+  /** 앞 단어와 `,` 로 이어진 words 의 자리(PowerShell). */
+  joined?: Set<number>;
   redirects: Redirect[];
 }
 

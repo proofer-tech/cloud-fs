@@ -2,15 +2,21 @@
 
 import { errorText, isVfsError, VfsError, type Dialect } from "../vfs/errors.js";
 import { formatPath, resolvePath, VIRTUAL_ROOT, type CfsPath } from "../vfs/path.js";
-import { ShellSyntaxError, type Pipeline, type Script, type SimpleCommand } from "./ast.js";
-import { expandValue, expandWord, type ExpandContext } from "./expand.js";
+import { ShellSyntaxError, type Pipeline, type Script, type SimpleCommand, type Word } from "./ast.js";
+import { parseCmd } from "./cmd.js";
+import { detectDialect } from "./detect.js";
+import { expandValue, expandWord, globText, type ExpandContext } from "./expand.js";
 import { isNullDevice, ShellFs, type Conflict, type Mounts } from "./fs.js";
+import { escapeGlob } from "./glob.js";
 import { Input, Output } from "./io.js";
 import { parsePosix } from "./posix.js";
+import { parsePowerShell } from "./powershell.js";
 import {
   parseOptions,
+  takesValue,
   UsageError,
   type CommandRegistry,
+  type CommandSpec,
   type Invocation,
   type ShellState,
   type Streams,
@@ -28,6 +34,8 @@ export interface ExecOptions {
   env?: Record<string, string>;
   stdin?: string | Uint8Array;
   dirStack?: CfsPath[];
+  /** cmd 의 드라이브별 현재 위치. 앞 exec 의 결과를 넘기면 이어진다. */
+  driveCwd?: Record<string, string[]>;
 }
 
 export interface ExecResult {
@@ -37,6 +45,9 @@ export interface ExecResult {
   cwd: CfsPath;
   dirStack: CfsPath[];
   conflicts: Conflict[];
+  /** 실제로 쓴 방언. `auto` 면 판정 결과다. */
+  dialect: Dialect;
+  driveCwd: Record<string, string[]>;
 }
 
 interface Run {
@@ -45,28 +56,35 @@ interface Run {
   fs: ShellFs;
 }
 
-const PARSERS: Partial<Record<Dialect, (source: string) => Script>> = { posix: parsePosix };
+const PARSERS: Record<Dialect, (source: string) => Script> = {
+  posix: parsePosix,
+  cmd: parseCmd,
+  powershell: parsePowerShell,
+};
 
-export async function exec(source: string, options: ExecOptions, dialect: Dialect = "posix"): Promise<ExecResult> {
+export async function exec(source: string, options: ExecOptions, shell: Dialect | "auto" = "posix"): Promise<ExecResult> {
+  const dialect = shell === "auto" ? detectDialect(source) : shell;
   const run: Run = { options, dialect, fs: new ShellFs(options.mounts, options.workspace) };
   const state: ShellState = {
     cwd: options.cwd ?? VIRTUAL_ROOT,
     dirStack: [...(options.dirStack ?? [])],
     vars: new Map(Object.entries(options.env ?? {})),
     status: 0,
+    driveCwd: new Map(Object.entries(options.driveCwd ?? {})),
   };
   const input = typeof options.stdin === "string" ? new TextEncoder().encode(options.stdin) : options.stdin;
   const streams: Streams = { stdin: new Input(input), stdout: new Output(), stderr: new Output() };
+  // 리다이렉트에 섞이지 않게 맨 앞에 직접 쓴다.
+  if (shell === "auto") streams.stderr.write(`cfs: shell auto: ${dialect}\n`);
 
   let script: Script = [];
   try {
-    const parse = PARSERS[dialect];
-    if (!parse) throw new ShellSyntaxError(`shell not supported: ${dialect}`);
-    script = parse(source);
+    script = PARSERS[dialect](source);
   } catch (error) {
     if (!(error instanceof ShellSyntaxError)) throw error;
-    streams.stderr.write(`cfs: ${error.message}\n`);
-    state.status = 2;
+    const failed = syntaxError(dialect, error.message);
+    streams.stderr.write(failed.stderr);
+    state.status = failed.exitCode;
   }
 
   for (const list of script) {
@@ -88,6 +106,8 @@ export async function exec(source: string, options: ExecOptions, dialect: Dialec
     cwd: state.cwd,
     dirStack: state.dirStack,
     conflicts: run.fs.conflicts,
+    dialect,
+    driveCwd: Object.fromEntries(state.driveCwd),
   };
 }
 
@@ -103,7 +123,8 @@ async function runPipeline(run: Run, pipeline: Pipeline, state: ShellState, stre
     const stdout = last ? streams.stdout : new Output();
     // bash 처럼 파이프의 각 명령은 cwd 와 변수를 따로 가진다.
     status = await runCommand(run, command, copyState(state), { stdin, stdout, stderr: streams.stderr });
-    if (!last) stdin = new Input(stdout.bytes());
+    // PowerShell 의 객체가 그대로 넘어가게 출력 통째를 준다.
+    if (!last) stdin = new Input(stdout);
   }
   state.status = status;
 }
@@ -113,16 +134,42 @@ const copyState = (state: ShellState): ShellState => ({
   dirStack: [...state.dirStack],
   vars: new Map(state.vars),
   status: state.status,
+  driveCwd: new Map(state.driveCwd),
 });
 
-/** 따옴표로 남은 `~` 는 홈이 아니라 그 이름의 파일이다. */
+/** posix 의 따옴표로 남은 `~` 와 cmd 의 `~` 는 홈이 아니라 그 이름의 파일이다. */
 function resolveArg(run: Run, state: ShellState, arg: string): CfsPath {
-  const path = run.dialect === "posix" && arg.startsWith("~") ? `./${arg}` : arg;
-  return resolvePath(path, { cwd: state.cwd, home: run.options.home, dialect: run.dialect });
+  let path = run.dialect !== "powershell" && arg.startsWith("~") ? `./${arg}` : arg;
+  if (run.dialect === "cmd" && /^nul:?$/i.test(arg)) path = "/dev/null";
+  return resolvePath(path, {
+    cwd: state.cwd,
+    home: run.options.home,
+    dialect: run.dialect,
+    driveCwd: run.dialect === "cmd" ? (drive) => (drive === state.cwd.drive ? undefined : state.driveCwd.get(drive)) : undefined,
+  });
+}
+
+function syntaxError(dialect: Dialect, message: string): { stderr: string; exitCode: number } {
+  if (dialect === "posix") return { stderr: `cfs: ${message}\n`, exitCode: 2 };
+  if (dialect === "cmd") return { stderr: `The syntax of the command is incorrect.\ncfs: ${message}\n`, exitCode: 1 };
+  return { stderr: `ParserError: ${message}\n`, exitCode: 1 };
+}
+
+function notFound(dialect: Dialect, name: string): { stderr: string; exitCode: number } {
+  if (dialect === "posix") return { stderr: `${name}: command not found\n`, exitCode: 127 };
+  if (dialect === "cmd") {
+    return { stderr: `'${name}' is not recognized as an internal or external command,\noperable program or batch file.\n`, exitCode: 9009 };
+  }
+  const line = `${name}: The term '${name}' is not recognized as a name of a cmdlet, function, script file, or executable program.`;
+  return { stderr: `${line}\n`, exitCode: 1 };
 }
 
 function describe(run: Run, error: unknown, name: string, path?: string): { stderr: string; exitCode: number } {
-  if (error instanceof UsageError) return { stderr: `${name}: ${error.message}\n`, exitCode: 2 };
+  if (error instanceof UsageError) {
+    // cmd 의 에러 문구에는 명령 이름이 붙지 않는다.
+    const prefix = run.dialect === "cmd" ? "" : `${name}: `;
+    return { stderr: `${prefix}${error.message}\n`, exitCode: run.dialect === "posix" ? 2 : 1 };
+  }
   if (isVfsError(error)) return errorText(error, run.dialect, { command: name, path });
   return { stderr: `${name}: ${error instanceof Error ? error.message : String(error)}\n`, exitCode: 1 };
 }
@@ -135,6 +182,7 @@ interface FileSink {
 
 async function runCommand(run: Run, command: SimpleCommand, state: ShellState, streams: Streams): Promise<number> {
   const context: ExpandContext = {
+    dialect: run.dialect,
     state,
     home: run.options.home,
     fs: run.fs,
@@ -142,11 +190,21 @@ async function runCommand(run: Run, command: SimpleCommand, state: ShellState, s
   };
   let { stdin, stdout, stderr } = streams;
   const sinks: FileSink[] = [];
-  let argv: string[] = [];
+  const argv: string[] = [];
+  const joined = new Set<number>();
   let status = 0;
 
   try {
-    for (const word of command.words) argv.push(...(await expandWord(word, context)));
+    let spec: CommandSpec | undefined;
+    for (const [i, word] of command.words.entries()) {
+      // cmd 와 PowerShell 의 명령 이름은 와일드카드가 아니다(`?`, `%`).
+      const value = run.dialect === "powershell" && spec && argv.length > 1 && takesValue(spec, argv.at(-1)!, run.dialect);
+      const glob = argv.length === 0 ? run.dialect === "posix" : !spec?.noGlob && !value;
+      const fields = await expandWord(word, context, glob);
+      if (command.joined?.has(i)) for (const k of fields.keys()) joined.add(argv.length + k);
+      argv.push(...fields);
+      if (argv.length > 0) spec ??= run.options.registry.lookup(argv[0]!, run.dialect);
+    }
 
     for (const redirect of command.redirects) {
       if (redirect.kind === "dup") {
@@ -155,7 +213,9 @@ async function runCommand(run: Run, command: SimpleCommand, state: ShellState, s
         else stderr = target;
         continue;
       }
-      const names = await expandWord(redirect.target, context);
+      // `2>$null` 은 버린다.
+      const nothing = run.dialect === "powershell" && isNull(redirect.target);
+      const names = nothing ? ["/dev/null"] : await expandWord(redirect.target, context);
       if (names.length !== 1) {
         stderr.write("cfs: ambiguous redirect\n");
         return await close(run, sinks, stderr, 1);
@@ -197,7 +257,7 @@ async function runCommand(run: Run, command: SimpleCommand, state: ShellState, s
     // `X=1 cmd` 의 값은 그 명령에만 보인다.
     const before = new Map(assigned.map(([name]) => [name, state.vars.get(name)]));
     for (const [name, value] of assigned) state.vars.set(name, expandValue(value, context));
-    status = await invoke(run, argv, state, { stdin, stdout, stderr });
+    status = await invoke(run, argv, state, { stdin, stdout, stderr }, joined);
     for (const [name, value] of before) {
       if (value === undefined) state.vars.delete(name);
       else state.vars.set(name, value);
@@ -223,15 +283,63 @@ async function close(run: Run, sinks: FileSink[], stderr: Output, status: number
   return status;
 }
 
-async function invoke(run: Run, argv: string[], state: ShellState, streams: Streams): Promise<number> {
-  const [name, ...rest] = argv as [string, ...string[]];
-  const spec = run.options.registry.lookup(name, run.dialect);
-  if (!spec) {
-    streams.stderr.write(`${name}: command not found\n`);
-    return 127;
-  }
+const isNull = (word: Word) => word.length === 1 && word[0]!.kind === "var" && word[0]!.name.toLowerCase() === "null";
+
+/** `G:` 로 드라이브를 바꾼다. cmd 는 그 드라이브에서 있던 위치로, PowerShell 도 같다. */
+async function switchDrive(run: Run, name: string, state: ShellState, streams: Streams): Promise<number> {
+  const drive = name[0]!.toUpperCase();
+  if (state.cwd.drive === drive) return 0;
+  const target: CfsPath = {
+    ...(state.cwd.workspace === undefined ? {} : { workspace: state.cwd.workspace }),
+    drive,
+    segments: state.driveCwd.get(drive) ?? [],
+    trailingSlash: false,
+  };
   try {
-    const parsed = parseOptions(spec, rest, run.dialect);
+    await run.fs.stat({ ...target, segments: [] });
+  } catch (error) {
+    if (!isVfsError(error, "ENOENT")) {
+      const failed = describe(run, error, name);
+      streams.stderr.write(failed.stderr);
+      return failed.exitCode;
+    }
+    const message = run.dialect === "cmd" ? "The system cannot find the drive specified." : `${name}: Cannot find drive. A drive with the name '${drive}' does not exist.`;
+    streams.stderr.write(`${message}\n`);
+    return 1;
+  }
+  if (state.cwd.drive !== null) state.driveCwd.set(state.cwd.drive, state.cwd.segments);
+  state.cwd = target;
+  return 0;
+}
+
+async function invoke(
+  run: Run,
+  argv: string[],
+  state: ShellState,
+  streams: Streams,
+  joined?: ReadonlySet<number>,
+): Promise<number> {
+  let [name, ...rest] = argv as [string, ...string[]];
+  if (run.dialect !== "posix" && /^[A-Za-z]:$/.test(name) && rest.length === 0) return switchDrive(run, name, state, streams);
+  let spec = run.options.registry.lookup(name, run.dialect);
+  // cmd 는 `dir/s`, `cd..`, `cd\` 처럼 붙여 쓸 수 있다.
+  const glued = !spec && run.dialect === "cmd" ? /^([A-Za-z]+)([\\/]|\.\.)(.*)$/.exec(name) : null;
+  if (glued && run.options.registry.lookup(glued[1]!, run.dialect)) {
+    name = glued[1]!;
+    rest = [glued[2]! + glued[3]!, ...rest];
+    spec = run.options.registry.lookup(name, run.dialect);
+  }
+  if (!spec) {
+    const failed = notFound(run.dialect, name);
+    streams.stderr.write(failed.stderr);
+    return failed.exitCode;
+  }
+  // PowerShell 의 에러는 별칭이 아니라 정식 cmdlet 이름을 앞에 붙인다.
+  const shown = run.dialect === "powershell" ? (spec.names.powershell?.[0] ?? name) : name;
+  const resolve = (arg: string) => resolveArg(run, state, arg);
+  try {
+    // 자리는 argv 기준이라 이름 하나를 뺀다.
+    const parsed = parseOptions(spec, rest, run.dialect, joined && new Set([...joined].map((i) => i - 1)));
     const call: Invocation = {
       ...streams,
       name,
@@ -243,8 +351,14 @@ async function invoke(run: Run, argv: string[], state: ShellState, streams: Stre
       values: (key) => parsed.options.get(key) ?? [],
       fs: run.fs,
       state,
-      resolve: (arg) => resolveArg(run, state, arg),
-      report: (error, path) => streams.stderr.write(describe(run, error, name, path).stderr),
+      resolve,
+      glob: (arg) => {
+        const windows = run.dialect !== "posix";
+        // posix 의 인자는 해석기가 이미 풀었다. 따옴표로 남긴 글자를 다시 맞추지 않는다.
+        const pattern = windows ? arg.replaceAll("\\", "/") : escapeGlob(arg);
+        return globText(arg, pattern, { dialect: run.dialect, fs: run.fs, resolve });
+      },
+      report: (error, path) => streams.stderr.write(describe(run, error, shown, path).stderr),
       run: async (next, override) => {
         if (next.length === 0) return 0;
         return invoke(run, next, copyState(state), { ...streams, ...override });
@@ -252,7 +366,7 @@ async function invoke(run: Run, argv: string[], state: ShellState, streams: Stre
     };
     return await spec.run(call);
   } catch (error) {
-    const failed = describe(run, error, name);
+    const failed = describe(run, error, shown);
     streams.stderr.write(failed.stderr);
     return failed.exitCode;
   }

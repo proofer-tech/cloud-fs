@@ -23,6 +23,8 @@ export interface CommandSpec {
   options?: OptionSpec[];
   /** true 면 옵션을 풀지 않고 인자를 그대로 args 에 준다(`echo`, `find`, `test`). */
   raw?: boolean;
+  /** true 면 인자의 와일드카드를 맞추지 않고 그대로 준다(`findstr`, `Where-Object`). 경로 인자는 glob 으로 푼다. */
+  noGlob?: boolean;
   /** exit code 를 돌려준다. VfsError 는 던지면 해석기가 stderr 와 exit 1 로 바꾼다. */
   run(call: Invocation): Promise<number>;
 }
@@ -33,6 +35,8 @@ export interface ShellState {
   vars: Map<string, string>;
   /** `$?` */
   status: number;
+  /** cmd 의 드라이브별 현재 위치. `G:` 로 돌아올 때 쓴다. */
+  driveCwd: Map<string, string[]>;
 }
 
 export interface Streams {
@@ -58,6 +62,11 @@ export interface Invocation extends Streams {
   state: ShellState;
   /** 확장이 끝난 인자를 경로로 읽는다. */
   resolve(arg: string): CfsPath;
+  /**
+   * 와일드카드를 맞춘다. 맞는 것이 없으면 arg 하나다. cmd 와 PowerShell 은 따옴표 안의 와일드카드도
+   * 명령이 푸니(`del "a b\\*.txt"`), 경로를 받는 명령은 두 방언에서 인자를 이것에 통과시킨다.
+   */
+  glob(arg: string): Promise<string[]>;
   /** 에러를 방언 문구로 stderr 에 쓴다. 여러 파일 가운데 하나가 실패해도 이어갈 때 쓴다. */
   report(error: unknown, path?: string): void;
   /** 등록된 명령을 확장 없이 부른다(`xargs`, `find -exec`). */
@@ -65,6 +74,42 @@ export interface Invocation extends Streams {
 }
 
 export class UsageError extends Error {}
+
+/** PowerShell 기본 별칭(`명령어-목록` 표). 명령은 정식 이름만 등록해도 별칭으로 불린다. */
+const ALIASES: Record<string, string> = Object.fromEntries(
+  Object.entries({
+    "Get-Location": "gl pwd",
+    "Set-Location": "cd sl chdir",
+    "Push-Location": "pushd",
+    "Pop-Location": "popd",
+    "Get-ChildItem": "ls dir gci",
+    "Get-Item": "gi",
+    "Get-ItemProperty": "gp",
+    "Resolve-Path": "rvpa",
+    "Get-Content": "gc cat type",
+    "Set-Content": "sc",
+    "Add-Content": "ac",
+    "Measure-Object": "measure",
+    "Select-String": "sls",
+    "Compare-Object": "compare diff",
+    "Format-Hex": "fhx",
+    "Sort-Object": "sort",
+    "Select-Object": "select",
+    "Where-Object": "where ?",
+    "ForEach-Object": "foreach %",
+    "Group-Object": "group",
+    "Tee-Object": "tee",
+    "Write-Output": "echo write",
+    "New-Item": "ni",
+    "Remove-Item": "rm del erase ri rmdir rd",
+    "Copy-Item": "cp copy cpi",
+    "Move-Item": "mv move mi",
+    "Rename-Item": "ren rni",
+    "Get-PSDrive": "gdr",
+    "New-PSDrive": "ndr mount",
+    "Remove-PSDrive": "rdr",
+  }).flatMap(([cmdlet, aliases]) => aliases.split(" ").map((alias) => [alias, cmdlet])),
+);
 
 export class CommandRegistry {
   private readonly tables: Record<Dialect, Map<string, CommandSpec>> = {
@@ -84,7 +129,10 @@ export class CommandRegistry {
   }
 
   lookup(name: string, dialect: Dialect): CommandSpec | undefined {
-    return this.tables[dialect].get(fold(name, dialect));
+    const direct = this.tables[dialect].get(fold(name, dialect));
+    if (direct || dialect !== "powershell") return direct;
+    const cmdlet = ALIASES[name.toLowerCase()];
+    return cmdlet === undefined ? undefined : this.tables[dialect].get(cmdlet.toLowerCase());
   }
 }
 
@@ -96,30 +144,79 @@ export interface Parsed {
   options: Map<string, string[]>;
 }
 
-export function parseOptions(spec: CommandSpec, argv: readonly string[], dialect: Dialect): Parsed {
+const USAGE = {
+  posix: {
+    missing: (flag: string) => `option requires an argument: ${flag}`,
+    unknown: (flag: string) => `unrecognized option '${flag}'`,
+    extra: (flag: string) => `option '${flag}' doesn't allow an argument`,
+  },
+  cmd: {
+    missing: (flag: string) => `Required parameter missing - "${flag}".`,
+    unknown: (flag: string) => `Invalid switch - "${flag}".`,
+    extra: (flag: string) => `Invalid switch - "${flag}".`,
+  },
+  powershell: {
+    missing: (flag: string) => `Missing an argument for parameter '${flag.slice(1)}'.`,
+    unknown: (flag: string) => `A parameter cannot be found that matches parameter name '${flag.slice(1)}'.`,
+    extra: (flag: string) => `Cannot convert the value given to the switch parameter '${flag.slice(1)}'.`,
+  },
+};
+
+/** PowerShell 은 겹치지 않으면 옵션 이름을 줄여 쓸 수 있다(`-rec`). */
+function matchOptions(spec: CommandSpec, flag: string, dialect: Dialect): OptionSpec[] {
+  const exact: OptionSpec[] = [];
+  const partial: OptionSpec[] = [];
+  const wanted = fold(flag, dialect);
+  for (const option of spec.options ?? []) {
+    const names = (option[dialect] ?? []).map((name) => fold(name, dialect));
+    if (names.includes(wanted)) exact.push(option);
+    else if (dialect === "powershell" && names.some((name) => name.startsWith(wanted))) partial.push(option);
+  }
+  return exact.length > 0 ? exact : partial;
+}
+
+/** 다음 인자를 값으로 가져가는 옵션인지. PowerShell 의 값(`-Filter *.md`)은 와일드카드를 맞추지 않는다. */
+export function takesValue(spec: CommandSpec, arg: string, dialect: Dialect): boolean {
+  if (spec.raw || !arg.startsWith("-") || arg.includes(":")) return false;
+  const matches = matchOptions(spec, arg, dialect);
+  return matches.length === 1 && matches[0]!.value === true;
+}
+
+/** joined 는 앞 인자와 `,` 로 이어진 argv 의 자리다(`-Property Name, Length`). */
+export function parseOptions(
+  spec: CommandSpec,
+  argv: readonly string[],
+  dialect: Dialect,
+  joined?: ReadonlySet<number>,
+): Parsed {
   const parsed: Parsed = { args: [], options: new Map() };
   if (spec.raw) {
     parsed.args = [...argv];
     return parsed;
   }
-  const known = new Map<string, OptionSpec>();
-  for (const option of spec.options ?? []) {
-    for (const flag of option[dialect] ?? []) known.set(fold(flag, dialect), option);
-  }
   const set = (option: OptionSpec, value: string) => {
     parsed.options.set(option.key, [...(parsed.options.get(option.key) ?? []), value]);
   };
+
+  const find = (flag: string): OptionSpec | undefined => {
+    const matches = matchOptions(spec, flag, dialect);
+    if (matches.length > 1 && dialect === "powershell") {
+      throw new UsageError(`Parameter cannot be processed because the parameter name '${flag.slice(1)}' is ambiguous.`);
+    }
+    return matches.at(-1);
+  };
+  const usage = USAGE[dialect];
 
   let ended = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     const next = (flag: string): string => {
       const value = argv[++i];
-      if (value === undefined) throw new UsageError(`option requires an argument: ${flag}`);
+      if (value === undefined) throw new UsageError(usage.missing(flag));
       return value;
     };
     const prefix = dialect === "cmd" ? "/" : "-";
-    if (ended || arg.length < 2 || !arg.startsWith(prefix)) {
+    if (ended || arg.length < 2 || !arg.startsWith(prefix) || (dialect === "powershell" && /^-\.?\d/.test(arg))) {
       parsed.args.push(arg);
     } else if (dialect === "posix" && arg === "--") {
       ended = true;
@@ -127,7 +224,7 @@ export function parseOptions(spec: CommandSpec, argv: readonly string[], dialect
       // `-rf`, `-n5`, `-n 5`
       for (let j = 1; j < arg.length; j++) {
         const flag = `-${arg[j]}`;
-        const option = known.get(flag);
+        const option = find(flag);
         if (!option) throw new UsageError(`invalid option -- '${arg[j]}'`);
         if (!option.value) {
           set(option, "");
@@ -141,15 +238,23 @@ export function parseOptions(spec: CommandSpec, argv: readonly string[], dialect
       const separator = arg.indexOf(dialect === "posix" ? "=" : ":");
       const flag = separator < 0 ? arg : arg.slice(0, separator);
       const inline = separator < 0 ? undefined : arg.slice(separator + 1);
-      const option = known.get(fold(flag, dialect));
+      const option = find(flag);
       if (!option) {
+        // `/s/b` 는 스위치를 붙여 쓴 것이다.
+        const glued = dialect === "cmd" ? arg.split(/(?=\/)/).map((f) => find(f)) : [];
+        if (glued.length > 1 && glued.every((o) => o && !o.value)) for (const o of glued) set(o!, "");
         // cmd 에서 `/g/폴더` 는 스위치가 아니라 경로다.
-        if (dialect === "cmd" && arg.indexOf("/", 1) >= 0) parsed.args.push(arg);
-        else throw new UsageError(`unrecognized option '${arg}'`);
+        else if (dialect === "cmd" && arg.indexOf("/", 1) >= 0) parsed.args.push(arg);
+        else throw new UsageError(usage.unknown(flag));
       } else if (option.value) {
         set(option, inline ?? next(flag));
+        while (joined?.has(i + 1)) set(option, argv[++i]!);
+      } else if (dialect === "powershell" && inline !== undefined) {
+        // `-Recurse:$false`
+        if (!/^(true|false)$/i.test(inline)) throw new UsageError(usage.extra(flag));
+        if (inline.toLowerCase() === "true") set(option, "");
       } else {
-        if (inline !== undefined) throw new UsageError(`option '${flag}' doesn't allow an argument`);
+        if (inline !== undefined) throw new UsageError(usage.extra(flag));
         set(option, "");
       }
     }

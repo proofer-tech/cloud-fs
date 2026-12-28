@@ -23,7 +23,7 @@ const literal = (c: string) => c.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 const inClass = (c: string) => (/[\\\]\[^-]/.test(c) ? `\\${c}` : c);
 
 /** 마디 하나를 정규식으로 바꾼다. 와일드카드가 하나도 없으면 undefined. */
-export function segmentRegExp(pattern: string): RegExp | undefined {
+export function segmentRegExp(pattern: string, ignoreCase = false): RegExp | undefined {
   const chars = [...nfc(pattern)];
   let source = "";
   let wild = false;
@@ -53,7 +53,7 @@ export function segmentRegExp(pattern: string): RegExp | undefined {
   }
   if (!wild) return undefined;
   try {
-    return new RegExp(`^${source}$`, "su");
+    return new RegExp(`^${source}$`, ignoreCase ? "isu" : "su");
   } catch {
     // `[z-a]` 같은 잘못된 범위는 bash 처럼 아무것도 맞지 않는다.
     return /(?!)/u;
@@ -90,11 +90,19 @@ interface Match {
   kind?: Stat["kind"];
 }
 
-/** 맞는 것이 없으면 bash 처럼 패턴 글자를 그대로 돌려준다. */
-export async function expandGlob(pattern: string, fs: ShellFs, resolve: (path: string) => CfsPath): Promise<string[]> {
-  const plain = [unescapeGlob(pattern)];
-  const segments = pattern.split("/");
-  if (!segments.some((s) => segmentRegExp(s))) return plain;
+/**
+ * 맞는 것이 없으면 undefined. windows(cmd, PowerShell)는 대소문자를 가리지 않고, `**` 와
+ * 점으로 시작하는 이름을 따로 다루지 않는다.
+ */
+export async function expandGlob(
+  pattern: string,
+  fs: ShellFs,
+  resolve: (path: string) => CfsPath,
+  windows = false,
+): Promise<string[] | undefined> {
+  // cmd 의 `*.*` 는 확장자 없는 이름도 맞는다.
+  const segments = pattern.split("/").map((s) => (windows ? (s === "*.*" ? "*" : s.replace(/\*{2,}/g, "*")) : s));
+  if (!segments.some((s) => segmentRegExp(s))) return undefined;
 
   const list = async (dir: string | undefined): Promise<{ name: string; kind: Stat["kind"] }[]> => {
     let entries: Stat[];
@@ -114,7 +122,11 @@ export async function expandGlob(pattern: string, fs: ShellFs, resolve: (path: s
         name: count.get(nfc(e.name))! > 1 ? `${e.name}~${e.id.slice(0, 8)}` : e.name,
         kind: e.kind,
       }))
-      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      .sort((a, b) => {
+        // cmd 와 PowerShell 은 대소문자를 가리지 않고 늘어놓는다.
+        const [x, y] = windows ? [a.name.toLowerCase(), b.name.toLowerCase()] : [a.name, b.name];
+        return x < y ? -1 : x > y ? 1 : 0;
+      });
   };
 
   // 적은 `/` 를 그대로 살린다(`/g/*`, `cfs://G/*`).
@@ -150,7 +162,7 @@ export async function expandGlob(pattern: string, fs: ShellFs, resolve: (path: s
         else next.push(...(match.path === undefined ? [] : [{ path: join(match.path, ""), kind: match.kind }]), ...below);
         continue;
       }
-      const regexp = segmentRegExp(segment);
+      const regexp = segmentRegExp(segment, windows);
       if (!regexp) {
         const path = join(match.path, unescapeGlob(segment));
         // 와일드카드 뒤의 고정 이름은 있는 것만 남긴다. 앞쪽 고정 마디는 그대로 잇는다.
@@ -165,7 +177,7 @@ export async function expandGlob(pattern: string, fs: ShellFs, resolve: (path: s
         continue;
       }
       for (const entry of await list(match.path)) {
-        if (entry.name.startsWith(".") && !segment.startsWith(".")) continue;
+        if (!windows && entry.name.startsWith(".") && !segment.startsWith(".")) continue;
         if (regexp.test(nfc(entry.name))) next.push({ path: join(match.path, entry.name), kind: entry.kind });
       }
     }
@@ -173,5 +185,5 @@ export async function expandGlob(pattern: string, fs: ShellFs, resolve: (path: s
   }
 
   const paths = [...new Set(matches.map((m) => m.path!))];
-  return paths.length > 0 ? paths : plain;
+  return paths.length > 0 ? paths : undefined;
 }

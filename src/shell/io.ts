@@ -1,28 +1,65 @@
 // 명령의 표준 입출력. 파이프는 동시에 돌리지 않고 앞 명령의 출력을 모아 다음 명령에 넘긴다.
 
+import { formatObjects, type PsObject } from "./objects.js";
+
 const encoder = new TextEncoder();
 
 export class Output {
-  private chunks: Uint8Array[] = [];
+  private items: (Uint8Array | PsObject)[] = [];
 
   write(data: string | Uint8Array): void {
     const bytes = typeof data === "string" ? encoder.encode(data) : data.slice();
-    if (bytes.length > 0) this.chunks.push(bytes);
+    if (bytes.length > 0) this.items.push(bytes);
+  }
+
+  /** PowerShell 명령의 출력. 다음 명령은 객체로 받고, 파일과 화면에는 표로 보인다. */
+  writeObject(object: PsObject): void {
+    this.items.push(object);
   }
 
   bytes(): Uint8Array {
-    return concat(this.chunks);
+    const chunks: Uint8Array[] = [];
+    let run: PsObject[] = [];
+    const flush = () => {
+      if (run.length > 0) chunks.push(encoder.encode(formatObjects(run)));
+      run = [];
+    };
+    for (const item of this.items) {
+      if (item instanceof Uint8Array) {
+        flush();
+        chunks.push(item);
+      } else run.push(item);
+    }
+    flush();
+    return concat(chunks);
+  }
+
+  /** 객체만 썼을 때의 객체 목록. 아무것도 안 썼으면 빈 목록, 글자가 섞였으면 undefined. */
+  objects(): PsObject[] | undefined {
+    const all = this.items.every((item): item is PsObject => !(item instanceof Uint8Array));
+    return all ? (this.items as PsObject[]) : undefined;
   }
 }
 
 /** 한 번 읽으면 비워진다. `a; b` 에서 앞 명령이 읽은 입력을 뒤 명령이 다시 받지 않는다. */
 export class Input {
-  constructor(private data: Uint8Array = new Uint8Array()) {}
+  private source: Uint8Array | Output;
+
+  constructor(source: Uint8Array | Output = new Uint8Array()) {
+    this.source = source;
+  }
 
   read(): Uint8Array {
-    const data = this.data;
-    this.data = new Uint8Array();
-    return data;
+    const source = this.source;
+    this.source = new Uint8Array();
+    return source instanceof Output ? source.bytes() : source;
+  }
+
+  /** 앞 명령이 객체를 넘겼으면 그 목록(걸러져 0개일 수 있다). 아니면 undefined 이고 입력은 남는다. */
+  readObjects(): PsObject[] | undefined {
+    const objects = this.source instanceof Output ? this.source.objects() : undefined;
+    if (objects) this.source = new Uint8Array();
+    return objects;
   }
 }
 
