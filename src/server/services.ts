@@ -1,7 +1,9 @@
 // 서버가 쓰는 저장소, 제공자, 동작 층을 한 곳에서 만든다. MCP 도구와 명령은 여기 것을 쓴다.
 
+import { OneDriveAdapter } from "../adapters/onedrive/index.js";
 import type { MountDeps, User } from "../mounts/context.js";
 import { GoogleProvider } from "../mounts/google.js";
+import { MicrosoftProvider } from "../mounts/microsoft.js";
 import { UserMountTable, type Adapters } from "../mounts/resolver.js";
 import { MountService } from "../mounts/service.js";
 import { TeamService } from "../mounts/teams.js";
@@ -11,16 +13,18 @@ import { TeamStore } from "../store/teams.js";
 import { VercelBlobStore } from "../store/vercel.js";
 
 /** 어댑터는 만들어지는 대로 여기 더한다. */
-const adapters: Adapters = {};
+const adapters: Adapters = {
+  onedrive: ({ root, accessToken }) => new OneDriveAdapter({ root, accessToken }),
+};
 
 export function createServices(blobs: BlobStore) {
   const teams = new TeamStore(blobs);
   const deps: MountDeps = {
     mounts: new MountStore(blobs),
     teams,
-    providers: { gdrive: new GoogleProvider() },
+    providers: { gdrive: new GoogleProvider(), onedrive: new MicrosoftProvider() },
     baseUrl: () => {
-      // 콜백 주소는 요청 헤더에서 만들지 않는다. 구글에 등록한 주소와 같아야 한다.
+      // 콜백 주소는 요청 헤더에서 만들지 않는다. 구글과 마이크로소프트에 등록한 주소와 같아야 한다.
       const fixed = process.env.PUBLIC_BASE_URL?.trim();
       if (!fixed) throw new Error("PUBLIC_BASE_URL must be set");
       return fixed.replace(/\/+$/, "");
