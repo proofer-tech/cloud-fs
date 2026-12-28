@@ -1,6 +1,8 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { handleMcp } from '../mcp/handler.js';
+import { TeamStore } from '../store/teams.js';
+import { VercelBlobStore } from '../store/vercel.js';
 import {
   authorize,
   authServerMetadata,
@@ -9,8 +11,13 @@ import {
   hostAllowed,
   protectedResourceMetadata,
   register,
+  setTeamRosterLookup,
   token,
 } from './oauth.js';
+
+// Team members sign in even when they are not on the allow lists.
+const teams = new TeamStore(new VercelBlobStore());
+setTeamRosterLookup((email) => teams.isMember(email));
 
 const app = new Hono();
 

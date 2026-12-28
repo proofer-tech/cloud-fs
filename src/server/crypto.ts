@@ -4,7 +4,7 @@
 // token can never be replayed as another.
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto';
 
-export type TokenType = 'client' | 'gstate' | 'code' | 'at' | 'rt' | 'session';
+export type TokenType = 'client' | 'gstate' | 'code' | 'at' | 'rt' | 'session' | 'drive';
 
 function rootSecret(): string {
   // No fallback to another secret: cloud-fs keys must stay independent.
@@ -34,7 +34,7 @@ export function seal(typ: TokenType, payload: Record<string, unknown>): string {
 }
 
 export function unseal<T = Record<string, unknown>>(typ: TokenType, token: string | undefined | null): T | null {
-  if (!token || token.length < 40 || token.length > 8192) return null;
+  if (!token || token.length < 40 || token.length > (typ === 'drive' ? 32768 : 8192)) return null;
   try {
     const raw = Buffer.from(token, 'base64url');
     const iv = raw.subarray(0, 12);
