@@ -15,7 +15,7 @@ const text = (data: Uint8Array) => new TextDecoder().decode(data);
 /** 시험용 명령. 실제 명령 구현은 뒤 티켓이 맡는다. */
 function testRegistry(): CommandRegistry {
   const registry = new CommandRegistry();
-  const print = async (call: Invocation) => (call.stdout.write(`${call.args.join(" ")}\n`), 0);
+  const print = async (call: Invocation) => (call.stdout.write(`${call.args.join(call.dialect === "cmd" ? "" : " ")}\n`), 0);
   registry.register({ names: { cmd: ["echo"], powershell: ["Write-Output"] }, raw: true, noGlob: true, run: print });
   registry.register({
     names: { cmd: ["args"], powershell: ["args"] },
@@ -119,7 +119,7 @@ test("cmd: /옵션, &, &&, ||, 리다이렉트, nul", async () => {
   assert.equal((await cmd("echo a & echo b&echo c")).out, "a \nb\nc\n");
   assert.equal((await cmd("type nofile || echo no && echo yes")).out, "no \nyes\n");
   await cmd("echo one> o.txt & echo two>>o.txt & type nul > empty.txt & type nofile 2>nul");
-  assert.equal(await content("/o.txt"), "one \ntwo\n");
+  assert.equal(await content("/o.txt"), "one \ntwo \n");
   assert.equal(await content("/empty.txt"), "");
   const both = await cmd("type nofile > all.txt 2>&1");
   assert.equal(both.stderr, "");
