@@ -1,0 +1,26 @@
+{
+  "name": "cloud-fs",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Remote MCP server that exposes cloud drives through a filesystem interface",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts"
+  },
+  "engines": {
+    "node": "22.x"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "fflate": "0.8.4",
+    "hono": "4.13.27",
+    "unpdf": "3.1.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "4.23.16",
+    "typescript": "^5.9.3"
+  }
+}
