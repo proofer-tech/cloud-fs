@@ -2,6 +2,7 @@
 
 import { OneDriveAdapter } from "../adapters/onedrive/index.js";
 import type { MountDeps, User } from "../mounts/context.js";
+import { userControl } from "../mounts/control.js";
 import { GoogleProvider } from "../mounts/google.js";
 import { MicrosoftProvider } from "../mounts/microsoft.js";
 import { UserMountTable, type Adapters } from "../mounts/resolver.js";
@@ -31,11 +32,19 @@ export function createServices(blobs: BlobStore) {
       return fixed.replace(/\/+$/, "");
     },
   };
+  const mounts = new MountService(deps);
+  const teamAdmin = new TeamService(teams);
+  const mountTable = (user: User, workspace?: string) => new UserMountTable(deps, adapters, user, workspace);
   return {
     teams,
-    mounts: new MountService(deps),
-    teamAdmin: new TeamService(teams),
-    mountTable: (user: User, workspace?: string) => new UserMountTable(deps, adapters, user, workspace),
+    mounts,
+    teamAdmin,
+    mountTable,
+    /** exec 에 넘길 마운트와 관리 통로. 같은 표를 봐야 mount 변경이 바로 보인다. */
+    session: (user: User, workspace?: string) => {
+      const table = mountTable(user, workspace);
+      return { mounts: table, control: userControl(user, table, mounts, teamAdmin) };
+    },
   };
 }
 

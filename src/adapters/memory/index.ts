@@ -11,8 +11,11 @@ import type {
   Quota,
   RequiredOps,
   SearchHit,
+  ServiceOps,
   Stat,
+  TextResult,
   TrashEntry,
+  UploadTarget,
   Version,
   WriteResult,
 } from "../../vfs/ops.js";
@@ -43,7 +46,7 @@ export interface SeedOptions {
 const encode = (data: string | Uint8Array): Uint8Array =>
   typeof data === "string" ? new TextEncoder().encode(data) : data.slice();
 
-export class MemoryAdapter implements RequiredOps, OptionalOps {
+export class MemoryAdapter implements RequiredOps, OptionalOps, ServiceOps {
   private nextId = 0;
   private readonly root: Node;
   private readonly trash: { node: Node; parent: Node; path: string; at: string }[] = [];
@@ -222,6 +225,26 @@ export class MemoryAdapter implements RequiredOps, OptionalOps {
     const node = this.lookup(path, true);
     if (node.kind !== "native") throw new VfsError("EINVAL", path, { detail: "not a native document" });
     return node.data.slice();
+  }
+
+  /** 가짜라서 추출하지 않고 글자로 읽는다. */
+  async text(path: string): Promise<TextResult> {
+    return { text: new TextDecoder().decode(this.fileAt(path).data), via: "memory" };
+  }
+
+  async url(path: string): Promise<string> {
+    return `memory://${this.lookup(path, true).id}`;
+  }
+
+  async upload_url(path: string, size?: number): Promise<UploadTarget> {
+    const { dir, node } = this.place(path);
+    this.assertWritable(node ?? dir, path);
+    return {
+      url: `memory://upload${path}`,
+      method: "PUT",
+      contentType: "application/octet-stream",
+      ...(size === undefined ? {} : { headers: { "content-length": String(size) } }),
+    };
   }
 
   async trash_list(): Promise<TrashEntry[]> {

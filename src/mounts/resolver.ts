@@ -72,6 +72,11 @@ export class UserMountTable implements Mounts {
       .map((drive) => ({ ...(table.mounts[drive] as Mount), drive, isDefault: table.defaultDrive === drive }));
   }
 
+  /** 마운트 표가 바뀌면 열어 둔 어댑터를 버린다. */
+  forget(): void {
+    this.opened.clear();
+  }
+
   /** `~` 가 가리키는 곳. 정하지 않았으면 undefined. */
   async home(workspace?: string): Promise<CfsPath | undefined> {
     const { defaultDrive } = await this.table(teamOf(workspace ?? this.current));

@@ -2,6 +2,7 @@
 
 import type { Dialect } from "../vfs/errors.js";
 import type { CfsPath } from "../vfs/path.js";
+import type { Control } from "./control.js";
 import type { ShellFs } from "./fs.js";
 import type { Input, Output } from "./io.js";
 
@@ -30,6 +31,10 @@ export interface CommandSpec {
 }
 
 export interface ShellState {
+  /** `cfs ws use` 로 바꾼다. 없으면 개인 워크스페이스다. */
+  workspace?: string;
+  /** `~` 가 가리키는 기본 마운트 루트. 워크스페이스마다 다르다. */
+  home?: CfsPath;
   cwd: CfsPath;
   dirStack: CfsPath[];
   vars: Map<string, string>;
@@ -60,6 +65,8 @@ export interface Invocation extends Streams {
   fs: ShellFs;
   /** `~` 가 가리키는 기본 마운트 루트. */
   home?: CfsPath;
+  /** 마운트와 팀 관리. 로그인한 사용자가 없는 실행에는 없다. */
+  control?: Control;
   /** 바꾸면 뒤 명령에 이어진다(`cd`). 파이프 안에서는 그 명령에만 남는다. */
   state: ShellState;
   /** 확장이 끝난 인자를 경로로 읽는다. */

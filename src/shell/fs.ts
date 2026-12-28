@@ -37,6 +37,8 @@ export class ShellFs {
   readonly conflicts: Conflict[] = [];
   private readonly byPath = new Map<string, string>();
   private readonly byId = new Map<string, string>();
+  /** `cfs ws use` 로 바꾼 워크스페이스. exec 를 시작한 워크스페이스 그대로면 undefined. */
+  switched?: string;
 
   constructor(
     private readonly mounts: Mounts,
@@ -56,7 +58,7 @@ export class ShellFs {
   async readdir(path: CfsPath): Promise<Stat[]> {
     if (path.drive === null) {
       // `ls /` 는 `g h o s` 처럼 소문자로 보인다.
-      const drives = await this.mounts.list(path.workspace);
+      const drives = await this.mounts.list(path.workspace ?? this.switched);
       return drives.map((d) => virtualDir(d.length === 1 ? d.toLowerCase() : d));
     }
     return this.at(path, (ops, inner) => ops.readdir(inner));
@@ -179,7 +181,7 @@ export class ShellFs {
    */
   async at<T>(path: CfsPath, call: (ops: FileSystemOps, inner: string) => Promise<T>): Promise<T> {
     this.assertInDrive(path, "EPERM");
-    const ops = await this.mounts.get(path.drive!, path.workspace);
+    const ops = await this.mounts.get(path.drive!, path.workspace ?? this.switched);
     if (!ops) throw new VfsError("ENOENT", formatPath(path));
     try {
       return await call(ops, mountPath(path));
@@ -205,7 +207,7 @@ export class ShellFs {
   }
 
   private mountKey(path: CfsPath): string {
-    return `${path.workspace ?? this.workspace ?? ""}/${path.drive}`;
+    return `${path.workspace ?? this.switched ?? this.workspace ?? ""}/${path.drive}`;
   }
 
   private pathKey(path: CfsPath): string {

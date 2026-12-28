@@ -45,8 +45,12 @@ export class Output {
 export class Input {
   private source: Uint8Array | Output;
 
-  constructor(source: Uint8Array | Output = new Uint8Array()) {
-    this.source = source;
+  /** 파이프, `<`, exec 의 stdin 처럼 입력을 실제로 받았는지. */
+  readonly given: boolean;
+
+  constructor(source?: Uint8Array | Output) {
+    this.given = source !== undefined;
+    this.source = source ?? new Uint8Array();
   }
 
   read(): Uint8Array {

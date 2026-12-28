@@ -2,6 +2,7 @@
 
 import { errorText, isVfsError, VfsError, type Dialect } from "../vfs/errors.js";
 import { formatPath, resolvePath, VIRTUAL_ROOT, type CfsPath } from "../vfs/path.js";
+import type { Control } from "./control.js";
 import { ShellSyntaxError, type Pipeline, type Script, type SimpleCommand, type Word } from "./ast.js";
 import { parseCmd } from "./cmd.js";
 import { detectDialect } from "./detect.js";
@@ -31,6 +32,8 @@ export interface ExecOptions {
   home?: CfsPath;
   /** 지금 워크스페이스 이름. 판 기억이 `cfs://<워크스페이스>/` 표기와 만나게 한다. */
   workspace?: string;
+  /** 마운트, 워크스페이스, 팀 명령이 쓴다. */
+  control?: Control;
   env?: Record<string, string>;
   stdin?: string | Uint8Array;
   dirStack?: CfsPath[];
@@ -44,6 +47,8 @@ export interface ExecResult {
   exitCode: number;
   cwd: CfsPath;
   dirStack: CfsPath[];
+  /** 실행을 마친 뒤의 현재 워크스페이스. 개인이면 `me` 다. */
+  workspace: string;
   conflicts: Conflict[];
   /** 실제로 쓴 방언. `auto` 면 판정 결과다. */
   dialect: Dialect;
@@ -66,6 +71,8 @@ export async function exec(source: string, options: ExecOptions, shell: Dialect 
   const dialect = shell === "auto" ? detectDialect(source) : shell;
   const run: Run = { options, dialect, fs: new ShellFs(options.mounts, options.workspace) };
   const state: ShellState = {
+    workspace: options.workspace,
+    home: options.home,
     cwd: options.cwd ?? VIRTUAL_ROOT,
     dirStack: [...(options.dirStack ?? [])],
     vars: new Map(Object.entries(options.env ?? {})),
@@ -100,6 +107,7 @@ export async function exec(source: string, options: ExecOptions, shell: Dialect 
     exitCode: state.status,
     cwd: state.cwd,
     dirStack: state.dirStack,
+    workspace: state.workspace ?? "me",
     conflicts: run.fs.conflicts,
     dialect,
     driveCwd: Object.fromEntries(state.driveCwd),
@@ -133,7 +141,15 @@ async function runPipeline(run: Run, pipeline: Pipeline, state: ShellState, stre
   state.status = status;
 }
 
+/** 파일 연산이 그 상태의 워크스페이스를 보게 한다. 바꾸지 않았으면 표의 기본값을 쓴다. */
+function enter(run: Run, state: ShellState): void {
+  const current = state.workspace ?? "me";
+  run.fs.switched = current === (run.options.workspace ?? "me") ? undefined : current;
+}
+
 const copyState = (state: ShellState): ShellState => ({
+  workspace: state.workspace,
+  home: state.home,
   cwd: state.cwd,
   dirStack: [...state.dirStack],
   vars: new Map(state.vars),
@@ -147,7 +163,7 @@ function resolveArg(run: Run, state: ShellState, arg: string): CfsPath {
   if (run.dialect === "cmd" && /^nul:?$/i.test(arg)) path = "/dev/null";
   return resolvePath(path, {
     cwd: state.cwd,
-    home: run.options.home,
+    home: state.home,
     dialect: run.dialect,
     driveCwd: run.dialect === "cmd" ? (drive) => (drive === state.cwd.drive ? undefined : state.driveCwd.get(drive)) : undefined,
   });
@@ -185,10 +201,11 @@ interface FileSink {
 }
 
 async function runCommand(run: Run, command: SimpleCommand, state: ShellState, streams: Streams): Promise<number> {
+  enter(run, state);
   const context: ExpandContext = {
     dialect: run.dialect,
     state,
-    home: run.options.home,
+    home: state.home,
     fs: run.fs,
     resolve: (path) => resolveArg(run, state, path),
   };
@@ -354,7 +371,8 @@ async function invoke(
       value: (key) => parsed.options.get(key)?.at(-1),
       values: (key) => parsed.options.get(key) ?? [],
       fs: run.fs,
-      home: run.options.home,
+      home: state.home,
+      control: run.options.control,
       state,
       resolve,
       glob: (arg) => {
@@ -367,13 +385,16 @@ async function invoke(
       report: (error, path) => streams.stderr.write(describe(run, error, shown, path).stderr),
       run: async (next, override) => {
         if (next.length === 0) return 0;
-        return invoke(run, next, copyState(state), { ...streams, ...override });
+        const status = await invoke(run, next, copyState(state), { ...streams, ...override });
+        enter(run, state);
+        return status;
       },
       script: async (source, override) => {
         const target = { ...streams, ...override };
         const inner = copyState(state);
         try {
           await runScript(run, PARSERS[run.dialect](source), inner, target);
+          enter(run, state);
           return inner.status;
         } catch (error) {
           if (!(error instanceof ShellSyntaxError)) throw error;
