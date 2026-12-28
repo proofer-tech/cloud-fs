@@ -103,5 +103,30 @@ export interface OptionalOps {
   quota(): Promise<Quota>;
 }
 
+export interface TextResult {
+  text: string;
+  /** 텍스트를 얻은 방법(`extract docx`). */
+  via: string;
+  /** 빠지거나 잘린 것이 있을 때의 안내. */
+  note?: string;
+}
+
+export interface UploadTarget {
+  /** 가진 사람은 로그인 없이 이 파일의 내용을 올릴 수 있다. */
+  url: string;
+  method: "PUT";
+  contentType: string;
+}
+
+/** `cfs text`, `cfs url`, `cfs upload-url` 이 쓰는 연산. 서비스마다 방법이 달라 어댑터가 구현한다. */
+export interface ServiceOps {
+  /** PDF, docx, xlsx, pptx, hwpx 와 네이티브 문서의 텍스트. 그 밖의 파일은 EINVAL. */
+  text(path: string): Promise<TextResult>;
+  /** 웹에서 여는 주소. 링크면 대상의 주소다. */
+  url(path: string): Promise<string>;
+  /** 큰 파일을 직접 올릴 주소. 파일이 있으면 내용을 바꾸고 없으면 만든다. size 는 알 때만 준다. */
+  upload_url(path: string, size?: number): Promise<UploadTarget>;
+}
+
 /** 선택 연산이 없는지는 `fs.copy === undefined` 처럼 확인한다. */
-export type FileSystemOps = RequiredOps & Partial<OptionalOps>;
+export type FileSystemOps = RequiredOps & Partial<OptionalOps & ServiceOps>;

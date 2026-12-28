@@ -1,10 +1,22 @@
 // 구글 드라이브 어댑터. `어댑터/구글드라이브.md` 구현표를 따른다. 마운트 하나에 인스턴스 하나이고
 // 요청마다 새로 만든다. 경로 캐시는 인스턴스 안 메모리에만 있다.
 
+import { extract, extractKind } from "../../extract/extract.js";
 import type { MountRoot } from "../../store/mounts.js";
 import { isVfsError, VfsError, type Errno } from "../../vfs/errors.js";
 import { assertNameFree, checkNewName, copyName, findByName, nfc } from "../../vfs/names.js";
-import type { OptionalOps, RequiredOps, Stat, WriteResult } from "../../vfs/ops.js";
+import type {
+  OptionalOps,
+  Quota,
+  RequiredOps,
+  SearchHit,
+  ServiceOps,
+  Stat,
+  TextResult,
+  TrashEntry,
+  UploadTarget,
+  WriteResult,
+} from "../../vfs/ops.js";
 import { DriveClient, DriveError, FOLDER, NATIVE_PREFIX, SHORTCUT, type FileMeta } from "./client.js";
 
 export interface GoogleDriveOptions {
@@ -20,6 +32,16 @@ const NATIVE: Record<string, { read: string; formats: string[] }> = {
   [`${NATIVE_PREFIX}presentation`]: { read: "text/plain", formats: ["pdf"] },
 };
 
+const DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+/** export 가 받는 형식. csv 는 첫 시트만 나온다(Drive API 의 제약). */
+const EXPORTS: Record<string, Record<string, string>> = {
+  [`${NATIVE_PREFIX}document`]: { md: "text/markdown", docx: DOCX, pdf: "application/pdf" },
+  [`${NATIVE_PREFIX}spreadsheet`]: { csv: "text/csv", pdf: "application/pdf" },
+  [`${NATIVE_PREFIX}presentation`]: { pdf: "application/pdf" },
+  [`${NATIVE_PREFIX}drawing`]: { pdf: "application/pdf" },
+};
+
 const MIME_BY_EXTENSION: Record<string, string> = {
   md: "text/markdown",
   txt: "text/plain",
@@ -30,7 +52,7 @@ const MIME_BY_EXTENSION: Record<string, string> = {
   png: "image/png",
   jpg: "image/jpeg",
   jpeg: "image/jpeg",
-  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  docx: DOCX,
   xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 };
@@ -70,7 +92,12 @@ const join = (parts: string[]) => "/" + parts.join("/");
 const isNative = (meta: FileMeta) =>
   meta.mimeType.startsWith(NATIVE_PREFIX) && meta.mimeType !== FOLDER && meta.mimeType !== SHORTCUT;
 
-export class GoogleDriveAdapter implements RequiredOps, Pick<OptionalOps, "copy"> {
+/** 부모를 거슬러 올라갈 때 한꺼번에 보내는 요청 수. */
+const PARENT_BATCH = 20;
+
+type Implemented = "copy" | "search" | "export" | "trash_list" | "restore" | "quota";
+
+export class GoogleDriveAdapter implements RequiredOps, Pick<OptionalOps, Implemented>, ServiceOps {
   private readonly drive: DriveClient;
   private readonly root: FileMeta;
   /** 부모 id -> 이름 -> 항목. */
@@ -255,6 +282,157 @@ export class GoogleDriveAdapter implements RequiredOps, Pick<OptionalOps, "copy"
     });
   }
 
+  search(root: string, text: string): Promise<SearchHit[]> {
+    return this.guard(root, async () => {
+      if (text.trim() === "") throw new VfsError("EINVAL", root, { detail: "search text is empty" });
+      // `root` 는 별칭이라 부모 id 와 견줄 실제 id 를 받는다.
+      const dir = await this.fresh((await this.directory(root)).id, root);
+      const located = await this.locate(await this.drive.search(text, dir.driveId ?? this.root.driveId), dir.id);
+      const base = split(root).map(nfc);
+      return located.map(({ meta, parts }) => ({ path: join([...base, ...parts]), stat: this.toStat(meta) }));
+    });
+  }
+
+  export(path: string, format: string): Promise<Uint8Array> {
+    return this.guard(path, async () => {
+      const meta = await this.file(path);
+      if (!isNative(meta)) throw new VfsError("EINVAL", path, { detail: "not a Google native document; copy it as is" });
+      const formats = EXPORTS[meta.mimeType] ?? {};
+      const key = format.toLowerCase().replace(/^\./, "");
+      if (!Object.hasOwn(formats, key)) {
+        const known = Object.keys(formats).join(", ");
+        throw new VfsError("EINVAL", path, {
+          detail: known ? `cannot export to ${format}; use one of: ${known}` : "this Google file type cannot be exported",
+        });
+      }
+      return this.drive.export(meta.id, formats[key]!);
+    });
+  }
+
+  /** 마운트 루트 아래에서 지운 것만 보인다. */
+  trash_list(): Promise<TrashEntry[]> {
+    return this.guard("/", async () => {
+      const located = await this.locate(await this.drive.trashed(this.root.driveId), (await this.fresh(this.root.id, "/")).id);
+      return located.map(({ meta, parts }) => ({
+        id: meta.id,
+        name: shown(meta.name),
+        originalPath: join(parts),
+        ...(meta.trashedTime ? { trashedAt: meta.trashedTime } : {}),
+      }));
+    });
+  }
+
+  restore(id: string): Promise<Stat> {
+    return this.guard(id, async () => {
+      const meta = await this.drive.get(id);
+      const [found] = await this.locate([meta], (await this.fresh(this.root.id, "/")).id);
+      if (!found || !meta.trashed) throw new VfsError("ENOENT", id, { detail: "not in the trash of this mount" });
+      const path = join(found.parts);
+      const parent = await this.drive.get(meta.parents![0]!);
+      if (parent.trashed) throw new VfsError("ENOENT", path, { detail: "parent folder is in the trash" });
+      assertNameFree(entries(await this.drive.children(parent)), shown(meta.name), path);
+      const restored = await this.drive.update(id, { trashed: false });
+      // 루트는 별칭(`root`)으로도 캐시에 들어 있어 전부 비운다.
+      this.cache.clear();
+      return this.toStat(restored);
+    });
+  }
+
+  quota(): Promise<Quota> {
+    return this.guard("/", async () => {
+      // about 은 로그인한 사람의 용량이라 공유 드라이브의 값으로 보이면 틀린 숫자가 된다.
+      if (this.root.driveId) throw new VfsError("ENOTSUP", "/", { detail: "Google does not report quota for shared drives" });
+      const { usage, limit } = await this.drive.storageQuota();
+      return { used: Number(usage ?? 0), ...(limit === undefined ? {} : { total: Number(limit) }) };
+    });
+  }
+
+  text(path: string): Promise<TextResult> {
+    return this.guard(path, async () => {
+      const meta = await this.file(path);
+      if (isNative(meta)) return { text: new TextDecoder().decode(await this.exportNative(meta, path)), via: "export" };
+      const kind = extractKind(meta);
+      if (!kind) throw new VfsError("EINVAL", path, { detail: "only PDF, docx, xlsx, pptx and hwpx text can be extracted" });
+      const data = await this.drive.download(meta.id);
+      try {
+        return await extract(kind, data);
+      } catch (error) {
+        throw new VfsError("EIO", path, { detail: `cannot read this ${kind}: ${(error as Error).message}`, cause: error });
+      }
+    });
+  }
+
+  url(path: string): Promise<string> {
+    return this.guard(path, async () => {
+      const target = await this.follow(await this.entry(path), path);
+      const link = target.webViewLink ?? (await this.fresh(target.id, path)).webViewLink;
+      if (!link) throw new VfsError("ENOTSUP", path, { detail: "Drive gives no web link for this item" });
+      return link;
+    });
+  }
+
+  upload_url(path: string, size?: number): Promise<UploadTarget> {
+    return this.guard(path, async () => {
+      if (size !== undefined && !(Number.isSafeInteger(size) && size >= 0)) throw new VfsError("EINVAL", path, { detail: "bad size" });
+      const place = await this.place(path);
+      let url: string;
+      let contentType: string;
+      if (place.found) {
+        const target = await this.follow(place.found, path);
+        if (target.mimeType === FOLDER) throw new VfsError("EISDIR", path);
+        this.assertWritable(target, path);
+        contentType = target.mimeType;
+        url = await this.drive.overwriteSession(target.id, contentType, size);
+      } else {
+        const name = await this.freeName(place.parent, place.name, path);
+        contentType = mimeFor(name);
+        url = await this.drive.createSession({ name, parents: [place.parent.id], mimeType: contentType }, size);
+      }
+      this.forget(place.parent.id);
+      return { url, method: "PUT", contentType };
+    });
+  }
+
+  /**
+   * 항목마다 부모를 거슬러 올라가 rootId 부터의 경로를 만든다. Drive 검색은 폴더 아래로 좁힐 수 없어서
+   * rootId 에 닿지 않는 것(마운트 밖)을 여기서 버린다.
+   */
+  private async locate(files: FileMeta[], rootId: string): Promise<{ meta: FileMeta; parts: string[] }[]> {
+    const folders = new Map<string, FileMeta | undefined>();
+    let next = files;
+    while (next.length > 0) {
+      const ids = [...new Set(next.flatMap((f) => f.parents?.[0] ?? []))].filter((id) => id !== rootId && !folders.has(id));
+      next = [];
+      for (let i = 0; i < ids.length; i += PARENT_BATCH) {
+        const batch = ids.slice(i, i + PARENT_BATCH);
+        const got = await Promise.all(batch.map((id) => this.visible(id)));
+        batch.forEach((id, n) => folders.set(id, got[n]));
+        next.push(...got.filter((f) => f !== undefined));
+      }
+    }
+    return files.flatMap((meta) => {
+      const parts: string[] = [];
+      let at: FileMeta | undefined = meta;
+      while (at) {
+        parts.unshift(shown(at.name));
+        const parent: string | undefined = at.parents?.[0];
+        if (parent === rootId) return [{ meta, parts }];
+        at = parent === undefined ? undefined : folders.get(parent);
+      }
+      return [];
+    });
+  }
+
+  /** 볼 권한이 없는 상위 폴더는 마운트 밖으로 본다. 다른 실패는 그대로 던진다. */
+  private async visible(id: string): Promise<FileMeta | undefined> {
+    try {
+      return await this.drive.get(id);
+    } catch (error) {
+      if (error instanceof DriveError && error.status === 404) return undefined;
+      throw error;
+    }
+  }
+
   /** 서비스 에러를 errno 로 바꾼다. */
   private async guard<T>(path: string, run: () => Promise<T>): Promise<T> {
     try {
@@ -264,6 +442,8 @@ export class GoogleDriveAdapter implements RequiredOps, Pick<OptionalOps, "copy"
       let code: Errno = "EIO";
       if (/storageQuota|quotaExceeded|teamDriveFileLimit/i.test(error.reason)) code = "EQUOTA";
       else if (error.status === 429 || /ratelimit/i.test(error.reason)) code = "ENOTSUP";
+      // 내보내기는 10MB 까지다. 권한 문제가 아니므로 403 이어도 EACCES 로 보이지 않게 한다.
+      else if (error.reason === "exportSizeLimitExceeded") code = "ENOTSUP";
       else if (error.status === 404) code = "ENOENT";
       else if (error.status === 403) code = "EACCES";
       throw new VfsError(code, path, { detail: error.message, cause: error });

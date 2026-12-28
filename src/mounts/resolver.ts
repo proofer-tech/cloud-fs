@@ -169,7 +169,7 @@ export class UserMountTable implements Mounts {
   }
 }
 
-const WRITES = new Set(["write", "create", "mkdir", "rename", "unlink", "rmdir", "copy", "symlink", "utimens", "restore"]);
+const WRITES = new Set(["write", "create", "mkdir", "rename", "unlink", "rmdir", "copy", "symlink", "utimens", "restore", "upload_url"]);
 
 /** ro 마운트. 바꾸는 연산은 어댑터에 닿기 전에 EROFS 다. */
 function readOnly(ops: FileSystemOps): FileSystemOps {
@@ -186,6 +186,10 @@ function readOnly(ops: FileSystemOps): FileSystemOps {
       }
       if (name === "stat") return async (path: string) => locked(await target.stat(path));
       if (name === "readdir") return async (path: string) => (await target.readdir(path)).map(locked);
+      if (name === "search") {
+        return async (root: string, text: string) =>
+          (await target.search!(root, text)).map((hit) => ({ ...hit, stat: locked(hit.stat) }));
+      }
       return value.bind(target);
     },
   });

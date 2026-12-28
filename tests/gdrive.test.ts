@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 
+import { strToU8, zipSync } from 'fflate';
+
 import { GoogleDriveAdapter } from '../src/adapters/gdrive/index.js';
 import { staticMounts, ShellFs } from '../src/shell/fs.js';
 import { isVfsError } from '../src/vfs/errors.js';
@@ -29,6 +31,7 @@ interface File {
 class FakeDrive {
   files = new Map<string, File>();
   calls: { method: string; url: URL }[] = [];
+  quota: { usage: string; limit?: string } = { usage: '10', limit: '100' };
   private next = 0;
   private sessions = new Map<string, (data: Buffer) => File>();
 
@@ -57,6 +60,12 @@ class FakeDrive {
     return [...this.files.values()].filter((f) => f.parents.includes(parent) && !f.trashed).map((f) => f.name);
   }
 
+  /** 지운 폴더 안의 항목도 trashed 다. */
+  private inTrash(f: File): boolean {
+    const parent = this.files.get(f.parents[0] ?? '');
+    return f.trashed || (parent !== undefined && this.inTrash(parent));
+  }
+
   private meta(f: File) {
     const native = f.mimeType.startsWith('application/vnd.google-apps.');
     return {
@@ -65,7 +74,9 @@ class FakeDrive {
       mimeType: f.mimeType,
       parents: f.parents,
       version: String(f.version),
-      trashed: f.trashed,
+      trashed: this.inTrash(f),
+      explicitlyTrashed: f.trashed,
+      webViewLink: `https://drive.example/${f.id}`,
       createdTime: '2026-01-01T00:00:00.000Z',
       modifiedTime: '2026-01-02T00:00:00.000Z',
       capabilities: { canEdit: f.canEdit },
@@ -82,6 +93,7 @@ class FakeDrive {
     assert.equal(headers.authorization, 'Bearer token');
     const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
     const fail = (status: number, reason: string) => json({ error: { message: reason, errors: [{ reason }] } }, status);
+    if (url.pathname === '/drive/v3/about') return json({ storageQuota: this.quota });
     const upload = url.pathname.startsWith('/upload/');
     const [id, action] = url.pathname.replace(/^(\/upload)?\/drive\/v3\/files\/?/, '').split('/');
     const file = id ? this.files.get(id) : undefined;
@@ -145,7 +157,19 @@ class FakeDrive {
     if (file) return json(this.meta(file));
 
     const q = url.searchParams.get('q')!;
-    const parent = /^'([^']+)' in parents/.exec(q)![1]!;
+    if (!q.includes(' in parents')) {
+      const text = /fullText contains '((?:\\.|[^'\\])*)'/.exec(q)?.[1]!.replace(/\\(.)/g, '$1');
+      const found = [...new Set(this.files.values())].filter((f) =>
+        text === undefined ? this.inTrash(f) : !this.inTrash(f) && `${f.name}\n${f.data}`.includes(text),
+      );
+      // 한 쪽에 하나씩 주어 쪽 넘김까지 시험한다.
+      const at = Number(url.searchParams.get('pageToken') ?? 0);
+      return json({
+        files: found.slice(at, at + 1).map((f) => this.meta(f)),
+        ...(at + 1 < found.length ? { nextPageToken: String(at + 1) } : {}),
+      });
+    }
+    const parent = this.files.get(/^'([^']+)' in parents/.exec(q)![1]!)?.id ?? '';
     const names = [...q.matchAll(/name = '((?:\\.|[^'\\])*)'/g)].map((m) => m[1]!.replace(/\\(.)/g, '$1'));
     const found = [...this.files.values()].filter(
       (f) => f.parents.includes(parent) && !f.trashed && (names.length === 0 || names.includes(f.name)),
@@ -356,6 +380,196 @@ test('모든 호출에 supportsAllDrives 가 붙고 공유 드라이브는 drive
   for (const { url } of drive.calls) assert.equal(url.searchParams.get('supportsAllDrives'), 'true', url.href);
   const lists = drive.calls.filter((c) => c.url.searchParams.has('q'));
   assert.equal(lists[0]!.url.searchParams.get('driveId'), 'D1');
+});
+
+/** 실제 드라이브처럼 `root` 는 별칭이고 부모 id 에는 진짜 id 가 나온다. */
+function aliased() {
+  const { drive, open } = setup();
+  const root = drive.files.get('root')!;
+  root.id = '0AROOT';
+  drive.files.set(root.id, root);
+  return { drive, open, fs: open(), root: root.id };
+}
+
+test('search 는 하위 폴더까지 경로와 함께 찾고 마운트 밖은 버린다', async () => {
+  const { drive, fs, root } = aliased();
+  const a = drive.add('a', FOLDER, root);
+  const b = drive.add('b', FOLDER, a.id);
+  drive.add("it's.md", 'text/markdown', b.id, { text: "예산 it's" });
+  drive.add('예산.txt', 'text/plain', root);
+  drive.add('예산-밖.txt', 'text/plain', 'elsewhere');
+  drive.add('예산-지움.txt', 'text/plain', a.id, { trashed: true });
+  drive.add('link', SHORTCUT, root, { target: a.id });
+
+  const paths = async (at: string, q: string) => (await fs.search(at, q)).map((h) => h.path).sort();
+  assert.deepEqual(await paths('/', '예산'), ["/a/b/it's.md", '/예산.txt']);
+  assert.deepEqual(await paths('/a', '예산'), ["/a/b/it's.md"]);
+  assert.deepEqual(await paths('/link', '예산'), ["/link/b/it's.md"]);
+  assert.deepEqual(await paths('/', "it's"), ["/a/b/it's.md"]);
+  assert.deepEqual(await paths('/', '없는말'), []);
+  assert.equal(text(await fs.read((await fs.search('/a', '예산'))[0]!.path)), "예산 it's");
+  await assert.rejects(fs.search('/', ' '), code('EINVAL'));
+  await assert.rejects(fs.search('/예산.txt', 'x'), code('ENOTDIR'));
+  await assert.rejects(fs.search('/없음', 'x'), code('ENOENT'));
+});
+
+test('공유 드라이브의 검색과 휴지통은 그 드라이브만 묻는다', async () => {
+  const { drive } = setup();
+  drive.add('', FOLDER, undefined, { id: 'D1' });
+  drive.add('hit', 'text/plain', 'D1');
+  const fs = new GoogleDriveAdapter({ root: { name: 'd', driveId: 'D1' }, accessToken: async () => 'token', fetch: drive.fetch });
+  assert.deepEqual((await fs.search('/', 'hit')).map((h) => h.path), ['/hit']);
+  await fs.unlink('/hit');
+  assert.equal((await fs.trash_list()).length, 1);
+  for (const { url } of drive.calls.filter((c) => c.url.searchParams.has('q'))) {
+    assert.equal(url.searchParams.get('driveId'), 'D1');
+    assert.equal(url.searchParams.get('corpora'), 'drive');
+  }
+  await assert.rejects(fs.quota(), code('ENOTSUP'));
+});
+
+test('export 는 문서 종류마다 정해진 형식만 받는다', async () => {
+  const { drive, fs } = setup();
+  drive.add('doc', DOC, 'root', { text: 'd' });
+  drive.add('sheet', SHEET, 'root', { text: 's' });
+  drive.add('deck', SLIDES, 'root', { text: 'p' });
+  drive.add('form', 'application/vnd.google-apps.form');
+  drive.add('plain.md', 'text/markdown');
+  assert.equal(text(await fs.export('/doc', 'md')), 'text/markdown:d');
+  assert.match(text(await fs.export('/doc', '.DOCX')), /wordprocessingml\.document:d$/);
+  assert.equal(text(await fs.export('/sheet', 'csv')), 'text/csv:s');
+  assert.equal(text(await fs.export('/deck', 'pdf')), 'application/pdf:p');
+  await assert.rejects(fs.export('/sheet', 'docx'), (error: unknown) => {
+    code('EINVAL')(error);
+    assert.match((error as Error).message, /use one of: csv, pdf/);
+    return true;
+  });
+  await assert.rejects(fs.export('/doc', 'constructor'), code('EINVAL'));
+  await assert.rejects(fs.export('/form', 'pdf'), code('EINVAL'));
+  await assert.rejects(fs.export('/plain.md', 'pdf'), code('EINVAL'));
+});
+
+test('10MB 를 넘는 내보내기는 권한 문제로 보이지 않는다', async () => {
+  const { drive } = setup();
+  drive.add('doc', DOC);
+  const limited = (async (input: string, init?: RequestInit) =>
+    input.includes('/export')
+      ? new Response(JSON.stringify({ error: { message: 'too large', errors: [{ reason: 'exportSizeLimitExceeded' }] } }), { status: 403 })
+      : drive.fetch(input, init)) as typeof fetch;
+  const fs = new GoogleDriveAdapter({ root: { name: 'd' }, accessToken: async () => 'token', fetch: limited });
+  await assert.rejects(fs.export('/doc', 'pdf'), code('ENOTSUP'));
+});
+
+test('quota 는 한도가 없으면 total 을 비운다', async () => {
+  const { drive, fs } = setup();
+  assert.deepEqual(await fs.quota(), { used: 10, total: 100 });
+  drive.quota = { usage: '7' };
+  assert.deepEqual(await fs.quota(), { used: 7 });
+});
+
+test('trash_list 는 직접 지운 것만 보이고 restore 는 제자리로 되돌린다', async () => {
+  const { drive, fs, root } = aliased();
+  const dir = drive.add('d', FOLDER, root);
+  const file = drive.add('f.md', 'text/markdown', dir.id, { text: 'f' });
+  const outside = drive.add('밖', 'text/plain', 'elsewhere', { trashed: true });
+
+  await fs.unlink('/d/f.md');
+  assert.deepEqual(await fs.trash_list(), [{ id: file.id, name: 'f.md', originalPath: '/d/f.md' }]);
+  await assert.rejects(fs.stat('/d/f.md'), code('ENOENT'));
+  assert.equal((await fs.restore(file.id)).name, 'f.md');
+  assert.equal(text(await fs.read('/d/f.md')), 'f');
+  assert.deepEqual(await fs.trash_list(), []);
+
+  // 폴더를 지우면 폴더만 보이고, 안의 것은 폴더부터 되돌려야 한다.
+  await fs.unlink('/d/f.md');
+  await fs.rmdir('/d');
+  await assert.rejects(fs.restore(file.id), code('ENOENT'));
+  await fs.restore(dir.id);
+  await fs.create('/d/F.md', bytes('새것'), true);
+  await assert.rejects(fs.restore(file.id), code('EEXIST'));
+  assert.equal(file.trashed, true);
+
+  await assert.rejects(fs.restore(dir.id), code('ENOENT'));
+  await assert.rejects(fs.restore(outside.id), code('ENOENT'));
+  await assert.rejects(fs.restore('nope'), code('ENOENT'));
+  assert.equal(outside.trashed, true);
+});
+
+/** 글자 하나 이상을 그리는 가장 작은 PDF. */
+function tinyPdf(words: string): string {
+  const stream = `BT /F1 12 Tf 10 100 Td (${words}) Tj ET`;
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+  let out = '%PDF-1.4\n';
+  const offsets = objects.map((body, i) => {
+    const at = out.length;
+    out += `${i + 1} 0 obj\n${body}\nendobj\n`;
+    return at;
+  });
+  const xref = out.length;
+  out += `xref\n0 6\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
+  return `${out}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+}
+
+test('text 는 PDF, docx, xlsx, pptx, hwpx 의 텍스트를 뽑는다', async () => {
+  const { drive, fs } = setup();
+  const zip = (files: Record<string, string>) =>
+    Buffer.from(zipSync(Object.fromEntries(Object.entries(files).map(([name, xml]) => [name, strToU8(xml)]))));
+  const add = (name: string, data: Buffer) => drive.add(name, 'application/octet-stream', 'root', { data });
+  add('a.pdf', Buffer.from(tinyPdf('Hello PDF'), 'latin1'));
+  add('a.docx', zip({ 'word/document.xml': '<w:p><w:r><w:t>워드</w:t></w:r></w:p>' }));
+  add('a.xlsx', zip({
+    'xl/workbook.xml': '<workbook><sheets><sheet name="표" sheetId="1" r:id="rId1"/></sheets></workbook>',
+    'xl/_rels/workbook.xml.rels': '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+    'xl/worksheets/sheet1.xml': '<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1" t="inlineStr"><is><t>둘</t></is></c></row></sheetData>',
+  }));
+  add('a.pptx', zip({ 'ppt/slides/slide1.xml': '<a:p><a:r><a:t>발표</a:t></a:r></a:p>' }));
+  add('a.hwpx', zip({ 'Contents/section0.xml': '<hp:p><hp:run><hp:t>한글</hp:t></hp:run></hp:p>' }));
+  add('broken.docx', Buffer.from('not a zip'));
+  add('a.bin', Buffer.from('x'));
+  drive.add('doc', DOC, 'root', { text: 'd' });
+
+  const expected = { pdf: /Hello PDF/, docx: /^워드$/, xlsx: /## 표\n1,둘/, pptx: /발표/, hwpx: /^한글$/ };
+  for (const [type, pattern] of Object.entries(expected)) assert.match((await fs.text(`/a.${type}`)).text, pattern, type);
+  assert.equal((await fs.text('/doc')).text, 'text/markdown:d');
+  await assert.rejects(fs.text('/broken.docx'), code('EIO'));
+  await assert.rejects(fs.text('/a.bin'), code('EINVAL'));
+});
+
+test('url 은 웹 링크를 주고 바로가기는 대상의 링크를 준다', async () => {
+  const { drive, fs, root } = aliased();
+  const file = drive.add('f', 'text/plain', root);
+  drive.add('link', SHORTCUT, root, { target: file.id });
+  assert.equal(await fs.url('/f'), `https://drive.example/${file.id}`);
+  assert.equal(await fs.url('/link'), `https://drive.example/${file.id}`);
+  assert.equal(await fs.url('/'), 'https://drive.example/0AROOT');
+  await assert.rejects(fs.url('/없음'), code('ENOENT'));
+});
+
+test('upload_url 의 주소로 새 파일을 만들고 있는 파일을 바꾼다', async () => {
+  const { drive, fs } = setup();
+  const put = async (url: string, body: string) =>
+    drive.fetch(url, { method: 'PUT', body: bytes(body), headers: { authorization: 'Bearer token' } });
+  const made = await fs.upload_url('/새.pdf', 3);
+  assert.equal(made.method, 'PUT');
+  assert.equal(made.contentType, 'application/pdf');
+  assert.deepEqual(drive.live('root'), []);
+  await put(made.url, 'one');
+  assert.equal(text(await fs.read('/새.pdf')), 'one');
+  await put((await fs.upload_url('/새.pdf')).url, 'two');
+  assert.equal(text(await fs.read('/새.pdf')), 'two');
+  assert.deepEqual(drive.live('root'), ['새.pdf']);
+
+  drive.add('doc', DOC);
+  drive.add('dir', FOLDER);
+  await assert.rejects(fs.upload_url('/doc'), code('EROFS'));
+  await assert.rejects(fs.upload_url('/dir'), code('EISDIR'));
+  await assert.rejects(fs.upload_url('/x', -1), code('EINVAL'));
 });
 
 test('어댑터 코드에 영구 삭제와 권한 호출이 없다', async () => {

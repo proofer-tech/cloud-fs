@@ -272,7 +272,9 @@ test('a ro mount refuses writes before they reach the adapter', async () => {
   await assert.rejects(ops.mkdir('/d'), code('EROFS'));
   await assert.rejects(ops.unlink('/a'), code('EROFS'));
   assert.equal((await ops.stat('/')).readOnly, true);
-  assert.deepEqual(await ops.readdir('/'), []);
+  s.adapter.seed('/found.md', { data: 'needle' });
+  assert.deepEqual((await ops.search!('/', 'needle')).map((h) => h.stat.readOnly), [true]);
+  assert.deepEqual((await ops.readdir('/')).map((e) => e.readOnly), [true]);
   assert.equal((await table.home())!.drive, 'G');
 });
 

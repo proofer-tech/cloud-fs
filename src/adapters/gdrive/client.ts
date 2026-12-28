@@ -12,7 +12,7 @@ export const NATIVE_PREFIX = "application/vnd.google-apps.";
 export const SIMPLE_UPLOAD_LIMIT = 5 * 1024 * 1024;
 
 const META_FIELDS =
-  "id,name,mimeType,size,createdTime,modifiedTime,version,md5Checksum,parents,driveId,webViewLink,trashed,capabilities(canEdit),shortcutDetails(targetId)";
+  "id,name,mimeType,size,createdTime,modifiedTime,version,md5Checksum,parents,driveId,webViewLink,trashed,explicitlyTrashed,trashedTime,capabilities(canEdit),shortcutDetails(targetId)";
 
 export interface FileMeta {
   id: string;
@@ -27,6 +27,10 @@ export interface FileMeta {
   driveId?: string;
   webViewLink?: string;
   trashed?: boolean;
+  /** 이 항목을 직접 지웠다. 지운 폴더 안에 들어 있을 뿐이면 false 다. */
+  explicitlyTrashed?: boolean;
+  /** 공유 드라이브의 항목에만 있다. */
+  trashedTime?: string;
   capabilities?: { canEdit?: boolean };
   shortcutDetails?: { targetId?: string };
 }
@@ -43,6 +47,9 @@ export class DriveError extends Error {
 }
 
 const quote = (value: string) => `'${value.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`;
+
+const wholeDrive = (driveId?: string): Record<string, string> =>
+  driveId ? { corpora: "drive", driveId } : { corpora: "user" };
 
 export class DriveClient {
   constructor(
@@ -83,9 +90,25 @@ export class DriveClient {
   }
 
   /** 폴더의 자식. names 를 주면 그 이름들 가운데 하나인 것만 받는다. */
-  async children(parent: { id: string; driveId?: string }, names?: string[]): Promise<FileMeta[]> {
+  children(parent: { id: string; driveId?: string }, names?: string[]): Promise<FileMeta[]> {
     const conditions = [`${quote(parent.id)} in parents`, "trashed = false"];
     if (names) conditions.push(`(${names.map((n) => `name = ${quote(n)}`).join(" or ")})`);
+    return this.list(conditions, parent.driveId ? { corpora: "drive", driveId: parent.driveId } : { corpora: "allDrives" });
+  }
+
+  /** 이름이나 본문에 text 가 있는 항목. driveId 가 없으면 내 드라이브 쪽을 찾는다. */
+  search(text: string, driveId?: string): Promise<FileMeta[]> {
+    const names = [...new Set([text.normalize("NFC"), text.normalize("NFD")])];
+    const matches = [...names.map((n) => `name contains ${quote(n)}`), `fullText contains ${quote(names[0]!)}`];
+    return this.list([`(${matches.join(" or ")})`, "trashed = false"], wholeDrive(driveId));
+  }
+
+  /** 직접 지운 항목. 지운 폴더 안에 있던 것은 폴더와 함께 돌아오므로 뺀다. */
+  async trashed(driveId?: string): Promise<FileMeta[]> {
+    return (await this.list(["trashed = true"], wholeDrive(driveId))).filter((f) => f.explicitlyTrashed !== false);
+  }
+
+  private async list(conditions: string[], scope: Record<string, string>): Promise<FileMeta[]> {
     const out: FileMeta[] = [];
     let pageToken: string | undefined;
     do {
@@ -95,7 +118,7 @@ export class DriveClient {
           pageSize: "1000",
           fields: `nextPageToken,incompleteSearch,files(${META_FIELDS})`,
           includeItemsFromAllDrives: "true",
-          ...(parent.driveId ? { corpora: "drive", driveId: parent.driveId } : { corpora: "allDrives" }),
+          ...scope,
           ...(pageToken ? { pageToken } : {}),
         }),
       );
@@ -105,6 +128,14 @@ export class DriveClient {
       pageToken = page.nextPageToken;
     } while (pageToken);
     return out;
+  }
+
+  /** 계정의 용량. 무제한 계정은 limit 이 없다. */
+  async storageQuota(): Promise<{ limit?: string; usage?: string }> {
+    const about = await this.json<{ storageQuota?: { limit?: string; usage?: string } }>(
+      this.send(`${API}/about`, { fields: "storageQuota(limit,usage)" }),
+    );
+    return about.storageQuota ?? {};
   }
 
   async download(id: string, range?: string): Promise<Uint8Array> {
@@ -136,10 +167,10 @@ export class DriveClient {
     return this.writeMeta("POST", "/files", metadata);
   }
 
-  /** 이름 바꾸기, 옮기기, 휴지통으로 보내기. */
+  /** 이름 바꾸기, 옮기기, 휴지통으로 보내기와 꺼내기. */
   update(
     id: string,
-    change: { name?: string; trashed?: true },
+    change: { name?: string; trashed?: boolean },
     move?: { addParents: string; removeParents: string },
   ): Promise<FileMeta> {
     return this.writeMeta("PATCH", `/files/${encodeURIComponent(id)}`, change, move);
@@ -149,10 +180,10 @@ export class DriveClient {
     return this.writeMeta("POST", `/files/${encodeURIComponent(id)}/copy`, metadata);
   }
 
-  createFile(metadata: { name: string; parents: string[]; mimeType: string }, bytes: Uint8Array): Promise<FileMeta> {
+  async createFile(metadata: { name: string; parents: string[]; mimeType: string }, bytes: Uint8Array): Promise<FileMeta> {
     if (bytes.length === 0) return this.createMeta(metadata);
     if (bytes.length > SIMPLE_UPLOAD_LIMIT) {
-      return this.resumable("POST", `${UPLOAD}/files`, metadata, metadata.mimeType, bytes);
+      return this.sendTo(await this.createSession(metadata, bytes.length), metadata.mimeType, bytes);
     }
     const boundary = `cfs-${crypto.randomUUID()}`;
     const body = new Uint8Array(Buffer.concat([
@@ -170,26 +201,34 @@ export class DriveClient {
     );
   }
 
-  overwrite(id: string, mimeType: string, bytes: Uint8Array): Promise<FileMeta> {
-    const url = `${UPLOAD}/files/${encodeURIComponent(id)}`;
-    if (bytes.length > SIMPLE_UPLOAD_LIMIT) return this.resumable("PATCH", url, {}, mimeType, bytes);
+  async overwrite(id: string, mimeType: string, bytes: Uint8Array): Promise<FileMeta> {
+    if (bytes.length > SIMPLE_UPLOAD_LIMIT) {
+      return this.sendTo(await this.overwriteSession(id, mimeType, bytes.length), mimeType, bytes);
+    }
     return this.json(
       this.send(
-        url,
+        `${UPLOAD}/files/${encodeURIComponent(id)}`,
         { uploadType: "media", fields: META_FIELDS },
         { method: "PATCH", headers: { "content-type": mimeType }, body: new Uint8Array(bytes) },
       ),
     );
   }
 
-  private async resumable(
-    method: string,
-    url: string,
-    metadata: object,
-    mimeType: string,
-    bytes: Uint8Array,
-  ): Promise<FileMeta> {
-    const session = await this.send(
+  /**
+   * 새 파일의 resumable 업로드 주소. 주소를 가진 쪽은 토큰 없이 이 파일 하나의 내용을 PUT 으로 올릴 수 있고
+   * 다른 것은 할 수 없다. 주소는 약 일주일 뒤 끝난다.
+   */
+  createSession(metadata: { name: string; parents: string[]; mimeType: string }, size?: number): Promise<string> {
+    return this.session("POST", `${UPLOAD}/files`, metadata, metadata.mimeType, size);
+  }
+
+  /** 있는 파일의 내용을 바꾸는 resumable 업로드 주소. */
+  overwriteSession(id: string, mimeType: string, size?: number): Promise<string> {
+    return this.session("PATCH", `${UPLOAD}/files/${encodeURIComponent(id)}`, {}, mimeType, size);
+  }
+
+  private async session(method: string, url: string, metadata: object, mimeType: string, size?: number): Promise<string> {
+    const res = await this.send(
       url,
       { uploadType: "resumable", fields: META_FIELDS },
       {
@@ -197,15 +236,19 @@ export class DriveClient {
         headers: {
           "content-type": "application/json; charset=UTF-8",
           "x-upload-content-type": mimeType,
-          "x-upload-content-length": String(bytes.length),
+          ...(size === undefined ? {} : { "x-upload-content-length": String(size) }),
         },
         body: JSON.stringify(metadata),
       },
     );
-    const location = session.headers.get("location");
+    const location = res.headers.get("location");
     if (!location) throw new DriveError(0, "noLocation", "Drive did not return an upload URL");
+    return location;
+  }
+
+  private sendTo(session: string, mimeType: string, bytes: Uint8Array): Promise<FileMeta> {
     return this.json(
-      this.send(location, {}, { method: "PUT", headers: { "content-type": mimeType }, body: new Uint8Array(bytes) }),
+      this.send(session, {}, { method: "PUT", headers: { "content-type": mimeType }, body: new Uint8Array(bytes) }),
     );
   }
 }
