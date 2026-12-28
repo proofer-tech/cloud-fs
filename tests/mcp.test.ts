@@ -1,0 +1,198 @@
+// MCP 요청(HTTP, Bearer, Mcp-Session-Id)부터 가짜 어댑터까지.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { Hono } from 'hono';
+
+process.env.TOKEN_SECRET = 'test-secret-test-secret-test-secret';
+process.env.PUBLIC_BASE_URL = 'https://cfs.example';
+process.env.ALLOWED_EMAILS = 'me@proofer.tech';
+
+const { handleMcp } = await import('../src/mcp/handler.js');
+const { buildServer } = await import('../src/mcp/server.js');
+const { createServices } = await import('../src/server/services.js');
+const { seal, nowSec } = await import('../src/server/crypto.js');
+const { MemoryBlobStore } = await import('../src/store/memory.js');
+const { MemoryAdapter } = await import('../src/adapters/memory/index.js');
+
+const user = { sub: '1', email: 'me@proofer.tech' };
+const URL_ = 'https://cfs.example/mcp';
+
+async function setup() {
+  const drives = new Map<string, InstanceType<typeof MemoryAdapter>>();
+  const drive = (name: string) => {
+    if (!drives.has(name)) drives.set(name, new MemoryAdapter());
+    return drives.get(name)!;
+  };
+  const provider = {
+    service: 'gdrive' as const,
+    defaultDrive: 'G',
+    authorizeUrl: () => 'https://consent.example/',
+    exchange: async () => ({ email: user.email, refreshToken: 'rt' }),
+    refresh: async () => ({ accessToken: 'at', expiresIn: 3600 }),
+    resolveRoot: async () => ({ folderId: 'r', name: 'r' }),
+    canAccess: async () => true,
+  };
+  const services = createServices(new MemoryBlobStore(), {
+    providers: { gdrive: provider },
+    adapters: { gdrive: ({ root }) => drive(root.name) },
+  });
+  const mount = (team?: string) =>
+    services.mounts.complete(
+      { kind: 'mount', ...user, service: 'gdrive', team, drive: 'G', root: {}, mode: 'rw', hidePrivate: true, isDefault: true, exp: nowSec() + 60 },
+      { email: user.email, refreshToken: 'rt' },
+    );
+  // 개인 G: 와 팀 G: 를 둔다.
+  await mount();
+  await services.teamAdmin.create(user, 'proofer');
+  await mount('proofer');
+
+  const app = new Hono().all('/mcp', (c) => handleMcp(c, (ctx) => buildServer(ctx, services)));
+  const token = seal('at', { sub: user.sub, em: user.email, aud: URL_, exp: nowSec() + 600 });
+  let session: string | undefined;
+  let id = 0;
+  const rpc = async (method: string, params: unknown) => {
+    const res = await app.request(URL_, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        ...(session ? { 'mcp-session-id': session } : {}),
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    session ??= res.headers.get('mcp-session-id') ?? undefined;
+    return ((await res.json()) as any).result;
+  };
+  await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } });
+  const call = async (name: string, args: Record<string, unknown> = {}) => {
+    const result = await rpc('tools/call', { name, arguments: args });
+    assert.ok(result.structuredContent?.workspace, `${name}: ${JSON.stringify(result)}`);
+    return { ...result.structuredContent, isError: result.isError === true };
+  };
+  const sh = (command: string, extra: Record<string, unknown> = {}) => call('exec', { command, shell: 'posix', ...extra });
+
+  const store = drive('r');
+  store.seed('/docs/a.md', { data: 'alpha\n' });
+  store.seed('/_private/secret.md', { data: 'alpha secret\n' });
+  store.seed('/_context-protocol/SCHEMA.md', { data: 'alpha schema\n' });
+  store.seed('/docs/_index.md', { data: 'index\n' });
+  return { rpc, call, sh, store, services };
+}
+
+test('exec: stdout, stderr, exit_code, cwd 를 돌려주고 세션이 위치를 기억한다', async () => {
+  const s = await setup();
+  const moved = await s.sh('cd /g/docs; cat a.md');
+  assert.deepEqual(
+    { stdout: moved.stdout, stderr: moved.stderr, exit_code: moved.exit_code, cwd: moved.cwd, workspace: moved.workspace },
+    { stdout: 'alpha\n', stderr: '', exit_code: 0, cwd: 'G:/docs', workspace: 'me' },
+  );
+  assert.equal((await s.sh('pwd')).stdout, 'G:/docs\n');
+  assert.equal((await s.sh('pwd', { cwd: 'G:/' })).cwd, 'G:/');
+  assert.equal((await s.sh('pwd', { cwd: 'G:/nope' })).errno, 'ENOENT');
+  assert.equal((await s.sh('cat', { stdin: 'in' })).stdout, 'in');
+  const auto = await s.call('exec', { command: 'Get-Location' });
+  assert.match(auto.stderr, /shell auto: powershell/);
+  assert.equal((await s.sh('cat nope')).exit_code, 1);
+  // 동시에 불러도 큐를 타서 위치 변경이 모두 반영된다.
+  await s.sh('cd /g');
+  await Promise.all([s.sh('cd docs'), s.sh('pushd /g/docs')]);
+  assert.equal((await s.sh('pwd')).stdout, 'G:/docs\n');
+});
+
+test('fs_*: 기본 연산마다 도구가 있고 fs_write 는 if_version 을 받는다', async () => {
+  const s = await setup();
+  const names = (await s.rpc('tools/list', {})).tools.map((t: { name: string }) => t.name);
+  for (const op of 'stat readdir read write create mkdir rename unlink rmdir copy symlink readlink utimens search export trash_list restore versions changes quota ontology'.split(' ')) {
+    assert.ok(names.includes(`fs_${op}`), op);
+  }
+  const read = await s.call('fs_read', { path: 'G:/docs/a.md' });
+  assert.equal(read.content, 'alpha\n');
+  const written = await s.call('fs_write', { path: 'G:/docs/a.md', content: 'one', if_version: read.version });
+  assert.equal(written.result.path, 'G:/docs/a.md');
+  const stale = await s.call('fs_write', { path: 'G:/docs/a.md', content: 'dHdv', encoding: 'base64', if_version: read.version });
+  assert.equal(stale.result.path, 'G:/docs/a (1).md');
+  assert.match(stale.warnings, /conflict/);
+  assert.equal((await s.call('fs_read', { path: 'G:/docs/a (1).md', offset: 1, length: 2 })).content, 'wo');
+
+  await s.call('fs_mkdir', { path: 'G:/n' });
+  await s.call('fs_create', { path: 'G:/n/-c.txt', content: '', exclusive: true });
+  assert.equal((await s.call('fs_create', { path: 'G:/n/-c.txt', exclusive: true })).errno, 'EEXIST');
+  await s.call('fs_copy', { from: 'G:/n/-c.txt', to: 'G:/n/d.txt' });
+  await s.call('fs_rename', { from: 'G:/n/d.txt', to: 'G:/n/e.txt' });
+  await s.call('fs_utimens', { path: 'G:/n/e.txt', mtime: '2020-01-01T00:00:00Z' });
+  await s.call('fs_symlink', { target: 'G:/n/e.txt', path: 'G:/n/l' });
+  assert.equal((await s.call('fs_readlink', { path: 'G:/n/l' })).result.target, 'G:/n/e.txt');
+  assert.equal((await s.call('fs_readdir', { path: 'G:/n' })).result.length, 3);
+  await s.call('fs_unlink', { path: 'G:/n/l' });
+  await s.call('fs_unlink', { path: 'G:/n/e.txt' });
+  await s.call('fs_unlink', { path: 'G:/n/-c.txt' });
+  await s.call('fs_rmdir', { path: 'G:/n' });
+  assert.equal((await s.call('fs_restore', { item: 'G:/n' })).isError, false);
+  assert.ok((await s.call('fs_trash_list', {})).result.length >= 3);
+  assert.equal((await s.call('fs_stat', { path: 'G:/n' })).result.kind, 'dir');
+  assert.ok((await s.call('fs_versions', { path: 'G:/docs/a.md' })).result.length > 1);
+  assert.ok((await s.call('fs_quota', { drive: 'G:' })).result.used > 0);
+  assert.ok((await s.call('fs_changes', { drive: 'G:' })).result.cursor);
+  assert.equal((await s.call('fs_search', { text: 'zzz' })).isError, false);
+  s.store.seed('/docs/gdoc', { kind: 'native', data: '# t\n' });
+  assert.equal((await s.call('fs_export', { path: 'G:/docs/gdoc', format: 'md' })).content, '# t\n');
+});
+
+test('워크스페이스: 입력은 그 호출에만 쓰고 cfs ws use 는 이어진다', async () => {
+  const s = await setup();
+  await s.sh('cd /g/docs');
+  const other = await s.sh('pwd', { workspace: 'proofer' });
+  assert.deepEqual([other.workspace, other.stdout], ['proofer', '/\n']);
+  assert.deepEqual(await s.sh('pwd').then((r) => [r.workspace, r.stdout]), ['me', 'G:/docs\n']);
+  assert.equal((await s.sh('cfs ws use proofer')).workspace, 'proofer');
+  assert.equal((await s.sh('pwd')).workspace, 'proofer');
+  assert.equal((await s.call('fs_stat', { path: 'G:/' })).workspace, 'proofer');
+  const refused = await s.sh('pwd', { workspace: 'nope' });
+  assert.deepEqual([refused.isError, refused.errno, refused.workspace], [true, 'EACCES', 'nope']);
+});
+
+test('hide_private: `_` 폴더는 목록, 찾기, 검색, 트리에서 빠진다', async () => {
+  const s = await setup();
+  for (const command of ['ls -a /g', 'ls -R /g', 'find /g', 'tree /g', 'grep -r alpha /g', 'cfs search alpha', 'du -a /g', 'echo /g/_*']) {
+    const out = (await s.sh(command)).stdout;
+    assert.doesNotMatch(out, /_private|secret|_context|schema/i, command);
+  }
+  assert.match((await s.sh('ls /g/docs')).stdout, /_index\.md/);
+  assert.doesNotMatch(JSON.stringify((await s.call('fs_readdir', { path: 'G:/' })).result), /_private|_context/);
+  assert.doesNotMatch(JSON.stringify((await s.call('fs_search', { text: 'alpha' })).result), /_private|_context/);
+  assert.doesNotMatch(JSON.stringify((await s.call('fs_changes', { drive: 'G:', cursor: '0' })).result), /_context/);
+  // 보려면 옵션을 끈다.
+  await s.sh('mount -o remount,show_private G:');
+  assert.match((await s.sh('ls /g')).stdout, /_context-protocol\n_private/);
+});
+
+test('_context-protocol 은 ontology 통로로 읽기만 한다', async () => {
+  const s = await setup();
+  assert.equal((await s.sh('cfs ontology')).stdout, 'G:/_context-protocol\n');
+  assert.equal((await s.sh('cfs ontology G:')).stdout, 'SCHEMA.md\n');
+  assert.equal((await s.sh('cfs ontology G:/SCHEMA.md')).stdout, 'alpha schema\n');
+  assert.equal((await s.sh('cfs ontology /g/_context-protocol/SCHEMA.md')).stdout, 'alpha schema\n');
+  assert.deepEqual((await s.call('fs_ontology')).result, ['G:/_context-protocol']);
+  assert.equal((await s.call('fs_ontology', { path: 'G:/' })).result[0].path, 'G:/_context-protocol/SCHEMA.md');
+  assert.equal((await s.call('fs_ontology', { path: 'G:/SCHEMA.md' })).content, 'alpha schema\n');
+
+  const file = 'G:/_context-protocol/SCHEMA.md';
+  for (const command of [
+    `cat ${file}`, `echo x > ${file}`, `echo x >> ${file}`, `rm ${file}`, 'rm -r G:/_context-protocol',
+    `mv ${file} G:/s.md`, `mv G:/docs/a.md G:/_context-protocol/a.md`, `cp ${file} G:/s.md`,
+    'touch G:/_context-protocol/new', 'cfs symlink G:/_context-protocol G:/link', 'ls G:/_Context-Protocol',
+  ]) {
+    assert.notEqual((await s.sh(command)).exit_code, 0, command);
+  }
+  for (const [name, args] of [
+    ['fs_read', { path: file }], ['fs_write', { path: file, content: 'x' }], ['fs_unlink', { path: file }],
+    ['fs_rename', { from: file, to: 'G:/s.md' }],
+  ] as const) {
+    assert.equal((await s.call(name, args)).errno, 'EACCES', name);
+  }
+  assert.equal(new TextDecoder().decode(await s.store.read('/_context-protocol/SCHEMA.md')), 'alpha schema\n');
+  // 통로는 `..` 로 밖에 나가지 않는다.
+  assert.equal((await s.call('fs_ontology', { path: 'G:/../docs/a.md' })).errno, 'ENOENT');
+});

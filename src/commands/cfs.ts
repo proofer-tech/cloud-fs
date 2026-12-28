@@ -3,12 +3,12 @@
 
 import { UsageError, type CommandRegistry, type Invocation } from "../shell/registry.js";
 import { PERSONAL_WORKSPACE } from "../store/teams.js";
-import { VfsError } from "../vfs/errors.js";
+import { isVfsError, VfsError } from "../vfs/errors.js";
 import { nfc } from "../vfs/names.js";
 import type { FileSystemOps, TrashEntry } from "../vfs/ops.js";
 import { formatPath, mountPath, normalizeDrive, resolvePath, VIRTUAL_ROOT, type CfsPath } from "../vfs/path.js";
 import { teamOf } from "../mounts/context.js";
-import { child, encoder, entryJson, writeJson } from "./common.js";
+import { byName, child, encoder, entryJson, writeJson } from "./common.js";
 import { requireControl, workspaceOf } from "./control.js";
 
 interface Args {
@@ -414,14 +414,45 @@ const OPERATIONS: Record<string, Operation> = {
   },
 };
 
+// `_context-protocol` 읽기 통로
+
+async function ontology(call: Invocation, argv: string[]): Promise<number> {
+  const args = parse(argv, {});
+  const [where] = operands(args, 0, 1, "ontology [path]");
+  if (where === undefined) {
+    // 지금 워크스페이스에서 온톨로지가 있는 드라이브를 알려 준다.
+    const found: string[] = [];
+    const status = await eachDrive(call, await mountsAt(call, "/"), async (path) => {
+      try {
+        found.push(formatPath((await call.fs.ontology(path)).path));
+      } catch (error) {
+        if (!isVfsError(error, "ENOENT")) throw error;
+      }
+    });
+    if (args.json) writeJson(call, found);
+    else for (const path of found) call.stdout.write(`${path}\n`);
+    return status !== 0 ? status : found.length > 0 ? 0 : 1;
+  }
+  const entry = await call.fs.ontology(call.resolve(where));
+  if (entry.data) {
+    call.stdout.write(entry.data);
+    return 0;
+  }
+  const entries = [...entry.entries!].sort((a, b) => byName(a.name, b.name));
+  if (args.json) writeJson(call, entries.map((s) => entryJson(child(entry.path, s.name), s)));
+  else for (const s of entries) call.stdout.write(`${s.name}${s.kind === "dir" ? "/" : ""}\n`);
+  return 0;
+}
+
 const EXTENSIONS: Record<string, Operation> = {
+  ontology,
   ws,
   team,
   trash: (call, argv) => {
     if (argv[0] !== "ls") throw new UsageError("usage: cfs trash ls [drive]");
     return trashList(call, argv.slice(1));
   },
-  trash_list: (call, argv) => trashList(call, [...argv, "--json"]),
+  trash_list: (call, argv) => trashList(call, ["--json", ...argv]),
   restore,
   search,
   text,

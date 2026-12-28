@@ -10,6 +10,8 @@ export interface SessionState {
   /** 없으면 가상 루트 `/`. */
   cwd?: CfsPath;
   dirStack: CfsPath[];
+  /** cmd 의 드라이브별 현재 위치. */
+  driveCwd?: Record<string, string[]>;
 }
 
 interface Queue {

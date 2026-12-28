@@ -5,6 +5,7 @@ import type { Mount, MountRoot, Service } from "../store/mounts.js";
 import { PERSONAL_WORKSPACE } from "../store/teams.js";
 import { VfsError } from "../vfs/errors.js";
 import type { FileSystemOps, Stat } from "../vfs/ops.js";
+import { hidePrivate } from "../vfs/private.js";
 import { normalizeDrive, type CfsPath } from "../vfs/path.js";
 import {
   accountTokens,
@@ -36,8 +37,14 @@ export interface MountEntry extends Mount {
   account?: string;
 }
 
+interface Opened {
+  /** 거르지 않은 어댑터. 온톨로지 통로만 쓴다. */
+  raw: FileSystemOps;
+  ops: FileSystemOps;
+}
+
 export class UserMountTable implements Mounts {
-  private readonly opened = new Map<string, Promise<FileSystemOps | undefined>>();
+  private readonly opened = new Map<string, Promise<Opened | undefined>>();
   private readonly tokens = new Map<string, { tokens: Tokens; until: number }>();
 
   constructor(
@@ -48,7 +55,16 @@ export class UserMountTable implements Mounts {
     private readonly current: string = PERSONAL_WORKSPACE,
   ) {}
 
-  get(drive: string, workspace?: string): Promise<FileSystemOps | undefined> {
+  async get(drive: string, workspace?: string): Promise<FileSystemOps | undefined> {
+    return (await this.opening(drive, workspace))?.ops;
+  }
+
+  /** `_context-protocol` 을 읽는 통로가 쓴다. 읽기 연산만 부른다. */
+  async raw(drive: string, workspace?: string): Promise<FileSystemOps | undefined> {
+    return (await this.opening(drive, workspace))?.raw;
+  }
+
+  private opening(drive: string, workspace?: string): Promise<Opened | undefined> {
     const team = teamOf(workspace ?? this.current);
     const key = `${team ?? ""}/${normalizeDrive(drive)}`;
     let ops = this.opened.get(key);
@@ -95,7 +111,7 @@ export class UserMountTable implements Mounts {
     return this.deps.mounts.readTeam(team);
   }
 
-  private async open(drive: string, team: string | undefined): Promise<FileSystemOps | undefined> {
+  private async open(drive: string, team: string | undefined): Promise<Opened | undefined> {
     const mount = row<Mount & { account?: string }>((await this.table(team)).mounts, drive);
     if (!mount) return undefined;
     const factory = this.adapters[mount.service];
@@ -121,7 +137,8 @@ export class UserMountTable implements Mounts {
         return tokens.accessToken;
       },
     });
-    return mount.mode === "ro" ? readOnly(ops) : ops;
+    const limited = mount.mode === "ro" ? readOnly(ops) : ops;
+    return { raw: ops, ops: mount.hidePrivate ? hidePrivate(limited) : limited };
   }
 
   /** 끝나기 1분 전까지는 받아 둔 것을 쓴다. */

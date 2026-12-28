@@ -1,6 +1,6 @@
 // 구문 트리를 돌린다. 서버 안에서만 돌고 외부 셸이나 프로세스를 띄우지 않는다.
 
-import { errorText, isVfsError, VfsError, type Dialect } from "../vfs/errors.js";
+import { errorText, isVfsError, VfsError, type Dialect, type Errno } from "../vfs/errors.js";
 import { formatPath, resolvePath, VIRTUAL_ROOT, type CfsPath } from "../vfs/path.js";
 import type { Control } from "./control.js";
 import { ShellSyntaxError, type Pipeline, type Script, type SimpleCommand, type Word } from "./ast.js";
@@ -36,6 +36,8 @@ export interface ExecOptions {
   control?: Control;
   env?: Record<string, string>;
   stdin?: string | Uint8Array;
+  /** 주면 source 를 파싱하지 않고 이 인자 그대로 명령 하나를 부른다(`fs_*` 도구). */
+  argv?: string[];
   dirStack?: CfsPath[];
   /** cmd 의 드라이브별 현재 위치. 앞 exec 의 결과를 넘기면 이어진다. */
   driveCwd?: Record<string, string[]>;
@@ -50,6 +52,8 @@ export interface ExecResult {
   /** 실행을 마친 뒤의 현재 워크스페이스. 개인이면 `me` 다. */
   workspace: string;
   conflicts: Conflict[];
+  /** 마지막으로 난 파일 에러의 이름. */
+  errno?: Errno;
   /** 실제로 쓴 방언. `auto` 면 판정 결과다. */
   dialect: Dialect;
   driveCwd: Record<string, string[]>;
@@ -59,6 +63,7 @@ interface Run {
   options: ExecOptions;
   dialect: Dialect;
   fs: ShellFs;
+  errno?: Errno;
 }
 
 const PARSERS: Record<Dialect, (source: string) => Script> = {
@@ -86,7 +91,7 @@ export async function exec(source: string, options: ExecOptions, shell: Dialect 
 
   let script: Script = [];
   try {
-    script = PARSERS[dialect](source);
+    if (!options.argv) script = PARSERS[dialect](source);
   } catch (error) {
     if (!(error instanceof ShellSyntaxError)) throw error;
     const failed = syntaxError(dialect, error.message);
@@ -94,7 +99,8 @@ export async function exec(source: string, options: ExecOptions, shell: Dialect 
     state.status = failed.exitCode;
   }
 
-  await runScript(run, script, state, streams);
+  if (options.argv) state.status = await invoke(run, options.argv, state, streams);
+  else await runScript(run, script, state, streams);
 
   // 리다이렉트로 가려지지 않게 마지막에 붙인다.
   for (const c of run.fs.conflicts) {
@@ -109,6 +115,7 @@ export async function exec(source: string, options: ExecOptions, shell: Dialect 
     dirStack: state.dirStack,
     workspace: state.workspace ?? "me",
     conflicts: run.fs.conflicts,
+    ...(run.errno ? { errno: run.errno } : {}),
     dialect,
     driveCwd: Object.fromEntries(state.driveCwd),
   };
@@ -190,7 +197,10 @@ function describe(run: Run, error: unknown, name: string, path?: string): { stde
     const prefix = run.dialect === "cmd" ? "" : `${name}: `;
     return { stderr: `${prefix}${error.message}\n`, exitCode: run.dialect === "posix" ? 2 : 1 };
   }
-  if (isVfsError(error)) return errorText(error, run.dialect, { command: name, path });
+  if (isVfsError(error)) {
+    run.errno = error.code;
+    return errorText(error, run.dialect, { command: name, path });
+  }
   return { stderr: `${name}: ${error instanceof Error ? error.message : String(error)}\n`, exitCode: 1 };
 }
 

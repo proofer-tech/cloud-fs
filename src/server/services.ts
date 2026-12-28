@@ -10,21 +10,22 @@ import { MountService } from "../mounts/service.js";
 import { TeamService } from "../mounts/teams.js";
 import type { BlobStore } from "../store/blob.js";
 import { MountStore } from "../store/mounts.js";
+import { SessionStore } from "../store/sessions.js";
 import { TeamStore } from "../store/teams.js";
 import { TrashStore } from "../store/trash.js";
 import { VercelBlobStore } from "../store/vercel.js";
 
-export function createServices(blobs: BlobStore) {
+export function createServices(blobs: BlobStore, overrides: Partial<Pick<MountDeps, "providers">> & { adapters?: Adapters } = {}) {
   const teams = new TeamStore(blobs);
   const trash = new TrashStore(blobs);
   // 어댑터는 만들어지는 대로 여기 더한다.
-  const adapters: Adapters = {
+  const adapters: Adapters = overrides.adapters ?? {
     onedrive: ({ root, accessToken }) => new OneDriveAdapter({ root, accessToken, trash }),
   };
   const deps: MountDeps = {
     mounts: new MountStore(blobs),
     teams,
-    providers: { gdrive: new GoogleProvider(), onedrive: new MicrosoftProvider() },
+    providers: overrides.providers ?? { gdrive: new GoogleProvider(), onedrive: new MicrosoftProvider() },
     baseUrl: () => {
       // 콜백 주소는 요청 헤더에서 만들지 않는다. 구글과 마이크로소프트에 등록한 주소와 같아야 한다.
       const fixed = process.env.PUBLIC_BASE_URL?.trim();
@@ -37,6 +38,7 @@ export function createServices(blobs: BlobStore) {
   const mountTable = (user: User, workspace?: string) => new UserMountTable(deps, adapters, user, workspace);
   return {
     teams,
+    sessions: new SessionStore(blobs),
     mounts,
     teamAdmin,
     mountTable,
@@ -47,5 +49,7 @@ export function createServices(blobs: BlobStore) {
     },
   };
 }
+
+export type Services = ReturnType<typeof createServices>;
 
 export const services = createServices(new VercelBlobStore());

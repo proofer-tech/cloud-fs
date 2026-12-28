@@ -4,11 +4,14 @@
 import { isVfsError, VfsError } from "../vfs/errors.js";
 import type { FileSystemOps, Stat, WriteResult } from "../vfs/ops.js";
 import { formatPath, mountPath, normalizeDrive, type CfsPath } from "../vfs/path.js";
+import { inOntology, isOntologyName, ONTOLOGY } from "../vfs/private.js";
 
 export interface Mounts {
   /** 그 문자에 마운트가 없으면 undefined. 계정 미연결이나 권한 없음은 VfsError 로 던진다. */
   get(drive: string, workspace?: string): Promise<FileSystemOps | undefined>;
   list(workspace?: string): Promise<string[]>;
+  /** hide_private 를 거르지 않은 드라이브. 없으면 get 과 같다. */
+  raw?(drive: string, workspace?: string): Promise<FileSystemOps | undefined>;
 }
 
 /** 워크스페이스 하나의 고정된 마운트 표. */
@@ -30,6 +33,15 @@ const EPOCH = new Date(0).toISOString();
 /** `/dev/null` 은 마운트가 아니라 해석기가 직접 다룬다. */
 export function isNullDevice(path: CfsPath): boolean {
   return path.drive === "dev" && path.segments.length === 1 && path.segments[0] === "null";
+}
+
+export interface OntologyEntry {
+  path: CfsPath;
+  stat: Stat;
+  /** 폴더일 때. */
+  entries?: Stat[];
+  /** 파일일 때. */
+  data?: Uint8Array;
 }
 
 export class ShellFs {
@@ -157,6 +169,39 @@ export class ShellFs {
       await ops.utimens(inner, mtime);
       if (current) this.remember(path, await follow(ops, inner));
     });
+  }
+
+  /**
+   * `_context-protocol` 읽기 통로. 경로에 그 폴더가 없으면 드라이브 루트의 것 아래로 본다.
+   * 읽기만 하고, 바로가기는 `_context-protocol` 안을 가리킬 때만 따라간다.
+   */
+  async ontology(path: CfsPath): Promise<OntologyEntry> {
+    this.assertInDrive(path, "EPERM");
+    const full = path.segments.some(isOntologyName) ? path : { ...path, segments: [ONTOLOGY, ...path.segments] };
+    const workspace = full.workspace ?? this.switched;
+    const ops = this.mounts.raw ? await this.mounts.raw(full.drive!, workspace) : await this.mounts.get(full.drive!, workspace);
+    if (!ops) throw new VfsError("ENOENT", formatPath(full));
+    try {
+      let inner = mountPath(full);
+      let stat = await ops.stat(inner);
+      for (let depth = 0; stat.kind === "symlink"; depth++) {
+        const target = ops.readlink && depth < 8 ? await ops.readlink(inner) : undefined;
+        if (target === undefined || !inOntology(target)) {
+          throw new VfsError("EACCES", inner, { detail: `the link leaves ${ONTOLOGY}` });
+        }
+        inner = target;
+        stat = await ops.stat(inner);
+      }
+      if (stat.kind === "dir") return { path: full, stat, entries: await ops.readdir(inner) };
+      if (stat.kind === "native" && ops.text) {
+        return { path: full, stat, data: new TextEncoder().encode((await ops.text(inner)).text) };
+      }
+      return { path: full, stat, data: await ops.read(inner) };
+    } catch (error) {
+      if (!isVfsError(error)) throw error;
+      const shown = error.path.startsWith("/") ? formatPath(inside(full, error.path)) : error.path;
+      throw new VfsError(error.code, shown, { detail: error.detail, cause: error });
+    }
   }
 
   /** 두 경로가 같은 마운트인지. */
