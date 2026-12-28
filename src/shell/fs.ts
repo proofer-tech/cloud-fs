@@ -1,0 +1,212 @@
+// 명령 구현이 쓰는 파일 연산. CfsPath 를 마운트와 마운트 안 경로로 나누고, 같은 exec 안에서
+// 읽은 판을 기억해 쓰기의 ifVersion 으로 넘긴다. exec 하나에 ShellFs 하나를 만든다.
+
+import { isVfsError, VfsError } from "../vfs/errors.js";
+import type { FileSystemOps, Stat, WriteResult } from "../vfs/ops.js";
+import { formatPath, mountPath, normalizeDrive, type CfsPath } from "../vfs/path.js";
+
+export interface Mounts {
+  /** 그 문자에 마운트가 없으면 undefined. 계정 미연결이나 권한 없음은 VfsError 로 던진다. */
+  get(drive: string, workspace?: string): Promise<FileSystemOps | undefined>;
+  list(workspace?: string): Promise<string[]>;
+}
+
+/** 워크스페이스 하나의 고정된 마운트 표. */
+export function staticMounts(table: Record<string, FileSystemOps>): Mounts {
+  const map = new Map(Object.entries(table).map(([drive, ops]) => [normalizeDrive(drive), ops]));
+  return {
+    get: async (drive, workspace) => (workspace === undefined ? map.get(drive) : undefined),
+    list: async (workspace) => (workspace === undefined ? [...map.keys()].sort() : []),
+  };
+}
+
+export interface Conflict {
+  path: string;
+  copyPath: string;
+}
+
+const EPOCH = new Date(0).toISOString();
+
+/** `/dev/null` 은 마운트가 아니라 해석기가 직접 다룬다. */
+export function isNullDevice(path: CfsPath): boolean {
+  return path.drive === "dev" && path.segments.length === 1 && path.segments[0] === "null";
+}
+
+export class ShellFs {
+  /** 이번 exec 에서 난 쓰기 충돌. */
+  readonly conflicts: Conflict[] = [];
+  private readonly byPath = new Map<string, string>();
+  private readonly byId = new Map<string, string>();
+
+  constructor(
+    private readonly mounts: Mounts,
+    private readonly workspace?: string,
+  ) {}
+
+  async stat(path: CfsPath): Promise<Stat> {
+    if (path.drive === null) return virtualDir("");
+    if (isNullDevice(path)) return { ...virtualDir("null"), kind: "file" };
+    const stat = await this.at(path, (ops, inner) => ops.stat(inner));
+    if (path.trailingSlash && stat.kind !== "dir" && stat.kind !== "symlink") {
+      throw new VfsError("ENOTDIR", formatPath(path));
+    }
+    return stat;
+  }
+
+  async readdir(path: CfsPath): Promise<Stat[]> {
+    if (path.drive === null) {
+      // `ls /` 는 `g h o s` 처럼 소문자로 보인다.
+      const drives = await this.mounts.list(path.workspace);
+      return drives.map((d) => virtualDir(d.length === 1 ? d.toLowerCase() : d));
+    }
+    return this.at(path, (ops, inner) => ops.readdir(inner));
+  }
+
+  async read(path: CfsPath, offset?: number, length?: number): Promise<Uint8Array> {
+    if (isNullDevice(path)) return new Uint8Array();
+    this.assertInDrive(path, "EISDIR");
+    return this.at(path, async (ops, inner) => {
+      // 판을 먼저 본다. 그 사이에 바뀌면 충돌로 판정되는 쪽이라 원본이 덮이지 않는다.
+      const stat = await follow(ops, inner);
+      const data = await ops.read(inner, offset, length);
+      this.remember(path, stat);
+      return data;
+    });
+  }
+
+  /** ifVersion 을 주지 않으면 이번 exec 에서 읽은 판을 쓴다. 읽은 적이 없으면 조건 없이 쓴다. */
+  async write(path: CfsPath, bytes: Uint8Array, ifVersion?: string): Promise<WriteResult> {
+    if (isNullDevice(path)) return { stat: await this.stat(path) };
+    this.assertInDrive(path, "EISDIR");
+    return this.at(path, async (ops, inner) => {
+      const known = ifVersion ?? (await this.recall(path, ops, inner));
+      const result = await ops.write(inner, bytes, known);
+      if (!result.conflict) {
+        this.remember(path, result.stat);
+        return result;
+      }
+      const conflict = {
+        path: formatPath(inside(path, result.conflict.path)),
+        copyPath: formatPath(inside(path, result.conflict.copyPath)),
+      };
+      this.conflicts.push(conflict);
+      this.remember(inside(path, result.conflict.copyPath), result.stat);
+      return { stat: result.stat, conflict };
+    });
+  }
+
+  /** 지금 내용을 읽어 뒤에 붙인다. 파일이 없으면 만든다. */
+  async append(path: CfsPath, bytes: Uint8Array): Promise<WriteResult> {
+    let old: Uint8Array = new Uint8Array();
+    try {
+      old = await this.read(path);
+    } catch (error) {
+      if (!isVfsError(error, "ENOENT")) throw error;
+    }
+    const joined = new Uint8Array(old.length + bytes.length);
+    joined.set(old);
+    joined.set(bytes, old.length);
+    return this.write(path, joined);
+  }
+
+  async create(path: CfsPath, bytes: Uint8Array | undefined, exclusive: boolean): Promise<Stat> {
+    this.assertInDrive(path, "EEXIST");
+    return this.at(path, (ops, inner) => ops.create(inner, bytes, exclusive));
+  }
+
+  async mkdir(path: CfsPath): Promise<Stat> {
+    this.assertInDrive(path, "EEXIST");
+    return this.at(path, (ops, inner) => ops.mkdir(inner));
+  }
+
+  /** 마운트가 다르면 EXDEV. 복사 후 삭제는 명령이 한다. */
+  async rename(from: CfsPath, to: CfsPath, replace?: boolean): Promise<void> {
+    this.assertInDrive(from, "EPERM");
+    this.assertInDrive(to, "EPERM");
+    if (this.mountKey(from) !== this.mountKey(to)) throw new VfsError("EXDEV", formatPath(to));
+    await this.at(from, (ops, inner) => ops.rename(inner, mountPath(to), replace));
+    this.byPath.delete(this.pathKey(from));
+    this.byPath.delete(this.pathKey(to));
+  }
+
+  async unlink(path: CfsPath): Promise<void> {
+    this.assertInDrive(path, "EPERM");
+    await this.at(path, (ops, inner) => ops.unlink(inner));
+    this.byPath.delete(this.pathKey(path));
+  }
+
+  async rmdir(path: CfsPath): Promise<void> {
+    this.assertInDrive(path, "EPERM");
+    await this.at(path, (ops, inner) => ops.rmdir(inner));
+  }
+
+  /**
+   * 선택 연산처럼 위에 없는 것을 부를 때 쓴다. 어댑터가 던진 VfsError 의 경로는
+   * 마운트 안 경로라서 정본 표기로 바꿔 다시 던진다.
+   */
+  async at<T>(path: CfsPath, call: (ops: FileSystemOps, inner: string) => Promise<T>): Promise<T> {
+    this.assertInDrive(path, "EPERM");
+    const ops = await this.mounts.get(path.drive!, path.workspace);
+    if (!ops) throw new VfsError("ENOENT", formatPath(path));
+    try {
+      return await call(ops, mountPath(path));
+    } catch (error) {
+      if (!isVfsError(error)) throw error;
+      const shown = error.path.startsWith("/") ? formatPath(inside(path, error.path)) : error.path;
+      throw new VfsError(error.code, shown, {
+        detail: error.detail,
+        candidates: error.candidates,
+        cause: error,
+      });
+    }
+  }
+
+  private assertInDrive(path: CfsPath, code: "EISDIR" | "EEXIST" | "EPERM"): void {
+    if (path.drive === null) throw new VfsError(code, "/");
+  }
+
+  private mountKey(path: CfsPath): string {
+    return `${path.workspace ?? this.workspace ?? ""}/${path.drive}`;
+  }
+
+  private pathKey(path: CfsPath): string {
+    return `${this.mountKey(path)}${mountPath(path)}`;
+  }
+
+  private remember(path: CfsPath, stat: Stat): void {
+    this.byPath.set(this.pathKey(path), stat.version);
+    this.byId.set(`${this.mountKey(path)}#${stat.id}`, stat.version);
+  }
+
+  /** 같은 파일을 다른 표기(대소문자, `이름~id8`, 바로가기)로 읽었으면 id 로 찾는다. */
+  private async recall(path: CfsPath, ops: FileSystemOps, inner: string): Promise<string | undefined> {
+    const direct = this.byPath.get(this.pathKey(path));
+    if (direct !== undefined || this.byId.size === 0) return direct;
+    try {
+      const stat = await follow(ops, inner);
+      return this.byId.get(`${this.mountKey(path)}#${stat.id}`);
+    } catch (error) {
+      if (isVfsError(error, "ENOENT")) return undefined;
+      throw error;
+    }
+  }
+}
+
+/** read, write 가 링크를 따라가므로 판도 대상의 것을 본다. */
+async function follow(ops: FileSystemOps, path: string): Promise<Stat> {
+  let stat = await ops.stat(path);
+  for (let depth = 0; stat.kind === "symlink" && ops.readlink && depth < 8; depth++) {
+    path = await ops.readlink(path);
+    stat = await ops.stat(path);
+  }
+  return stat;
+}
+
+/** 같은 마운트의 마운트 안 경로를 CfsPath 로 되돌린다. */
+function inside(base: CfsPath, inner: string): CfsPath {
+  return { ...base, segments: inner.split("/").filter((s) => s !== ""), trailingSlash: false };
+}
+
+function virtualDir(name: string): Stat {
+  return { name, kind: "dir", size: 0, mtime: EPOCH, ctime: EPOCH, version: "", readOnly: true, id: `root:${name}` };
+}

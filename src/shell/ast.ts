@@ -1,0 +1,30 @@
+// 방언 파서가 만들고 실행기가 돌리는 구문 트리.
+
+export type WordPart =
+  | { kind: "text"; value: string; quoted: boolean }
+  | { kind: "var"; name: string; quoted: boolean };
+
+export type Word = WordPart[];
+
+export type Redirect =
+  | { kind: "file"; fd: 0 | 1 | 2; mode: "read" | "write" | "append"; target: Word }
+  /** `2>&1` 은 fd 2, to 1 이다. */
+  | { kind: "dup"; fd: 1 | 2; to: 1 | 2 };
+
+export interface SimpleCommand {
+  assignments: { name: string; value: Word }[];
+  words: Word[];
+  redirects: Redirect[];
+}
+
+export type Pipeline = SimpleCommand[];
+
+export interface AndOr {
+  first: Pipeline;
+  rest: { op: "&&" | "||"; pipeline: Pipeline }[];
+}
+
+/** `;` 나 줄바꿈으로 나눈 목록. */
+export type Script = AndOr[];
+
+export class ShellSyntaxError extends Error {}
