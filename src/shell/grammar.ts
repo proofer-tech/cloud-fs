@@ -85,7 +85,7 @@ export function parseTokens(tokens: Token[], head?: HeadRule): Script {
         break;
       }
     }
-    if (result.assignments.length + result.words.length + result.redirects.length === 0) throw near();
+    if (!result.loop && result.assignments.length + result.words.length + result.redirects.length === 0) throw near();
     return result;
   };
 

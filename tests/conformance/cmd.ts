@@ -20,6 +20,11 @@ export const CMD: Scenario[] = [
   same('forfiles /p sub /m *.md /c "cmd /c echo @file"'),
   same('forfiles /p sub /c "cmd /c echo @fname @ext @isdir"'),
   same("if exist a.txt echo yes"),
+  same("for %I in (a.txt sub\\b.md) do @echo %~nxI %~nI %~xI"),
+  same("for %I in (sub\\*) do @echo %~nxI %~zI"),
+  same('for %I in ("x y.txt" z) do @echo %I %~I'),
+  same("for /d %I in (*) do @echo %I"),
+  same("for /l %I in (1,1,3) do @echo %I"),
   same("if not exist nope (echo no) else (echo yes)", { todo: "49eb1f4b 괄호 블록" }),
   // 읽기
   same("type a.txt"),

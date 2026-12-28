@@ -17,6 +17,17 @@ export interface SimpleCommand {
   /** 앞 단어와 `,` 로 이어진 words 의 자리(PowerShell). */
   joined?: Set<number>;
   redirects: Redirect[];
+  /** cmd 의 `for`. 있으면 words 와 redirects 는 비어 있다. */
+  loop?: ForLoop;
+}
+
+export interface ForLoop {
+  variable: string;
+  kind: "files" | "dirs" | "range";
+  /** `/r` 의 시작 폴더. `/r` 뒤에 폴더를 안 적었으면 `.` 이다. */
+  recurse?: Word;
+  set: Word[];
+  body: Script;
 }
 
 export type Pipeline = SimpleCommand[];

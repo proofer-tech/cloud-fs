@@ -3,13 +3,14 @@
 import { errorText, isVfsError, VfsError, type Dialect, type Errno } from "../vfs/errors.js";
 import { formatPath, resolvePath, VIRTUAL_ROOT, type CfsPath } from "../vfs/path.js";
 import type { Control } from "./control.js";
-import { ShellSyntaxError, type Pipeline, type Script, type SimpleCommand, type Word } from "./ast.js";
+import { ShellSyntaxError, type ForLoop, type Pipeline, type Script, type SimpleCommand, type Word } from "./ast.js";
 import { parseCmd } from "./cmd.js";
 import { detectDialect } from "./detect.js";
 import { expandValue, expandWord, globText, type ExpandContext } from "./expand.js";
 import { isNullDevice, ShellFs, type Conflict, type Mounts } from "./fs.js";
 import { escapeGlob } from "./glob.js";
 import { Input, Output } from "./io.js";
+import { iterate } from "./forloop.js";
 import { parsePosix } from "./posix.js";
 import { parsePowerShell } from "./powershell.js";
 import {
@@ -212,6 +213,7 @@ interface FileSink {
 
 async function runCommand(run: Run, command: SimpleCommand, state: ShellState, streams: Streams): Promise<number> {
   enter(run, state);
+  if (command.loop) return runFor(run, command.loop, state, streams);
   const context: ExpandContext = {
     dialect: run.dialect,
     state,
@@ -295,6 +297,28 @@ async function runCommand(run: Run, command: SimpleCommand, state: ShellState, s
     }
   }
   return await close(run, sinks, streams.stderr, status);
+}
+
+async function runFor(run: Run, loop: ForLoop, state: ShellState, streams: Streams): Promise<number> {
+  const context: ExpandContext = {
+    dialect: run.dialect,
+    state,
+    home: state.home,
+    fs: run.fs,
+    resolve: (path) => resolveArg(run, state, path),
+  };
+  try {
+    state.status = 0;
+    await iterate(loop, context, async (body) => {
+      await runScript(run, body, state, streams);
+      enter(run, state);
+    });
+  } catch (error) {
+    const failed = describe(run, error, "for");
+    streams.stderr.write(failed.stderr);
+    state.status = failed.exitCode;
+  }
+  return state.status;
 }
 
 /** 리다이렉트로 모은 출력을 쓴다. 쓰기에 실패하면 exit 1 이다. */
@@ -395,7 +419,10 @@ async function invoke(
       report: (error, path) => streams.stderr.write(describe(run, error, shown, path).stderr),
       run: async (next, override) => {
         if (next.length === 0) return 0;
-        const status = await invoke(run, next, copyState(state), { ...streams, ...override });
+        const { cwd, ...redirected } = override ?? {};
+        const inner = copyState(state);
+        if (cwd) inner.cwd = cwd;
+        const status = await invoke(run, next, inner, { ...streams, ...redirected });
         enter(run, state);
         return status;
       },

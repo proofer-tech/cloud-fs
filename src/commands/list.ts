@@ -31,7 +31,7 @@ import { modeText } from "./exist.js";
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /** 여섯 달 안이면 시각을, 아니면 연도를 보인다. 시각은 UTC 다. */
-function lsDate(iso: string): string {
+export function lsDate(iso: string): string {
   const date = new Date(iso);
   const recent = Math.abs(Date.now() - date.getTime()) < 183 * 24 * 3600 * 1000;
   const tail = recent ? date.toISOString().slice(11, 16) : String(date.getUTCFullYear()).padStart(5);

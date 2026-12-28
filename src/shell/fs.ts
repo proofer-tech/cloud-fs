@@ -279,7 +279,7 @@ export class ShellFs {
 }
 
 /** read, write 가 링크를 따라가므로 판도 대상의 것을 본다. */
-async function follow(ops: FileSystemOps, path: string): Promise<Stat> {
+export async function follow(ops: FileSystemOps, path: string): Promise<Stat> {
   let stat = await ops.stat(path);
   for (let depth = 0; stat.kind === "symlink" && ops.readlink && depth < 8; depth++) {
     path = await ops.readlink(path);

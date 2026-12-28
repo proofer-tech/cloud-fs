@@ -6,6 +6,8 @@ import type { Dialect } from "../vfs/errors.js";
 const CMDLET =
   /^\s*(Add|Clear|Compare|Compress|ConvertFrom|ConvertTo|Copy|Expand|Export|ForEach|Format|Get|Group|Import|Invoke|Join|Measure|Move|New|Out|Pop|Push|Read|Remove|Rename|Resolve|Select|Set|Sort|Split|Start|Stop|Tee|Test|Where|Write)-[A-Za-z]+(?=$|[\s;|>])/i;
 
+const FOR_LOOP = /^\s*for\s+(?:\/[dlrf]\s+(?:(?:"[^"]*"|[^\s%"]+)\s+)?)*%%?[A-Za-z]\s+in\s*\(/i;
+
 /**
  * cmd 명령마다 있는 스위치 글자. posix 의 `/g` 는 G 드라이브 경로라서, 그 명령에 없는 글자는
  * 스위치로 보지 않는다.
@@ -37,6 +39,7 @@ const isSwitches = (token: string, letters: string) =>
 
 export function detectDialect(source: string): Dialect {
   if (CMDLET.test(source)) return "powershell";
+  if (FOR_LOOP.test(source)) return "cmd";
   // 작은따옴표 안은 posix 의 서식 문자열일 수 있다(`date '+%H%M'`).
   const bare = source.replace(/"[^"]*"|'[^']*'/g, (quoted) => (quoted.startsWith("'") ? "''" : quoted));
   if (/%[A-Za-z_][A-Za-z0-9_()]*%/.test(bare)) return "cmd";
