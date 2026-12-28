@@ -1,5 +1,6 @@
 // 서버가 쓰는 저장소, 제공자, 동작 층을 한 곳에서 만든다. MCP 도구와 명령은 여기 것을 쓴다.
 
+import { GoogleDriveAdapter } from "../adapters/gdrive/index.js";
 import { OneDriveAdapter } from "../adapters/onedrive/index.js";
 import type { MountDeps, User } from "../mounts/context.js";
 import { userControl } from "../mounts/control.js";
@@ -18,8 +19,9 @@ import { VercelBlobStore } from "../store/vercel.js";
 export function createServices(blobs: BlobStore, overrides: Partial<Pick<MountDeps, "providers">> & { adapters?: Adapters } = {}) {
   const teams = new TeamStore(blobs);
   const trash = new TrashStore(blobs);
-  // 어댑터는 만들어지는 대로 여기 더한다.
+  // hidePrivate 는 마운트 표가 어댑터를 감싸 적용하므로(vfs/private.ts) 넘기지 않는다.
   const adapters: Adapters = overrides.adapters ?? {
+    gdrive: ({ root, accessToken }) => new GoogleDriveAdapter({ root, accessToken }),
     onedrive: ({ root, accessToken }) => new OneDriveAdapter({ root, accessToken, trash }),
   };
   const deps: MountDeps = {

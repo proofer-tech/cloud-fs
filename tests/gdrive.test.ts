@@ -9,6 +9,14 @@ import { staticMounts, ShellFs } from '../src/shell/fs.js';
 import { isVfsError } from '../src/vfs/errors.js';
 import { resolvePath } from '../src/vfs/path.js';
 
+process.env.TOKEN_SECRET ??= 'test-secret-test-secret-test-secret';
+process.env.GOOGLE_CLIENT_ID ??= 'cid.example';
+process.env.GOOGLE_CLIENT_SECRET ??= 'gsecret';
+process.env.PUBLIC_BASE_URL ??= 'https://cfs.example';
+const { mountRoutes } = await import('../src/server/mount-routes.js');
+const { createServices } = await import('../src/server/services.js');
+const { MemoryBlobStore } = await import('../src/store/memory.js');
+
 const FOLDER = 'application/vnd.google-apps.folder';
 const SHORTCUT = 'application/vnd.google-apps.shortcut';
 const DOC = 'application/vnd.google-apps.document';
@@ -588,4 +596,71 @@ test('utimens 는 modifiedTime 만 바꾼다', async () => {
   await fs.utimens('/a.txt', '2020-01-01T00:00:00Z');
   assert.equal((await fs.stat('/a.txt')).mtime, '2020-01-01T00:00:00.000Z');
   assert.equal(file.data.toString(), 'a');
+});
+
+test('동의로 만든 마운트의 driveId, folderId 가 어댑터의 루트가 되어 마운트 표로 읽힌다', async (t) => {
+  const { drive } = aliased();
+  const email = 'user@example.com';
+  drive.add('mine.txt', 'text/plain', '0AROOT', { text: 'mine' });
+  drive.add('', FOLDER, undefined, { id: 'D1' });
+  drive.add('outside.txt', 'text/plain', 'D1', { text: 'outside' });
+  const dir = drive.add('프로젝트', FOLDER, 'D1');
+  drive.add('a.txt', 'text/plain', dir.id, { text: 'inside' });
+  drive.add('_비공개', FOLDER, dir.id);
+
+  const json = (body: unknown) => new Response(JSON.stringify(body));
+  t.mock.method(globalThis, 'fetch', (async (input: string, init?: RequestInit) => {
+    const { origin, pathname } = new URL(input);
+    if (origin === 'https://oauth2.googleapis.com') {
+      const claims = Buffer.from(JSON.stringify({ email, email_verified: true })).toString('base64url');
+      return json({
+        access_token: 'token',
+        refresh_token: 'rt',
+        expires_in: 3600,
+        scope: 'openid email https://www.googleapis.com/auth/drive',
+        id_token: `h.${claims}.s`,
+      });
+    }
+    if (pathname === '/drive/v3/drives') return json({ drives: [{ id: 'D1', name: '팀' }] });
+    return drive.fetch(input, init);
+  }) as typeof fetch);
+
+  const services = createServices(new MemoryBlobStore());
+  const user = { sub: '1', email };
+  const mount = async (request: object) => {
+    const { loginUrl } = await services.mounts.request(user, { service: 'gdrive', ...request });
+    const query = new URLSearchParams({ code: 'c', state: new URL(loginUrl).searchParams.get('state')! });
+    const res = await mountRoutes(services.mounts).request(`/gdrive/callback?${query}`);
+    assert.equal(res.status, 200, await res.text());
+  };
+  await mount({ drive: 'G' });
+  await mount({ drive: 'T', root: { drive: '팀' } });
+  await mount({ drive: 'P', root: { drive: '팀', folder: '/프로젝트' }, mode: 'ro' });
+  await mount({ drive: 'Q', root: { drive: '팀', folder: '/프로젝트' }, hidePrivate: false });
+
+  const table = services.mountTable(user);
+  const roots = Object.fromEntries((await table.entries()).map((e) => [e.drive, e.root]));
+  assert.deepEqual(roots.G, { folderId: '0AROOT', name: 'My Drive' });
+  assert.deepEqual(roots.T, { driveId: 'D1', folderId: 'D1', name: '팀' });
+  assert.deepEqual(roots.P, { driveId: 'D1', folderId: dir.id, name: '팀/프로젝트' });
+
+  const shell = new ShellFs(table);
+  const names = async (path: string) => (await shell.readdir(resolvePath(path))).map((s) => s.name).sort();
+  drive.calls = [];
+  assert.equal(text(await shell.read(resolvePath('P:/a.txt'))), 'inside');
+  const lists = drive.calls.filter((c) => c.url.searchParams.has('q'));
+  assert.ok(lists.length > 0);
+  for (const { url } of lists) {
+    assert.equal(url.searchParams.get('driveId'), 'D1');
+    assert.ok(url.searchParams.get('q')!.startsWith(`'${dir.id}' in parents`));
+  }
+  assert.equal(text(await shell.read(resolvePath('G:/mine.txt'))), 'mine');
+  assert.equal(text(await shell.read(resolvePath('T:/프로젝트/a.txt'))), 'inside');
+  await assert.rejects(shell.read(resolvePath('P:/outside.txt')), code('ENOENT'));
+
+  assert.deepEqual(await names('G:/'), ['mine.txt']);
+  assert.deepEqual(await names('T:/'), ['outside.txt', '프로젝트']);
+  assert.deepEqual(await names('P:/'), ['a.txt']);
+  assert.deepEqual(await names('Q:/'), ['_비공개', 'a.txt']);
+  await assert.rejects(shell.write(resolvePath('P:/a.txt'), bytes('x')), code('EROFS'));
 });
