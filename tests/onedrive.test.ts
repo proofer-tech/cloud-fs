@@ -32,6 +32,7 @@ const bytes = (text: string) => new TextEncoder().encode(text);
 const text = (data: Uint8Array) => new TextDecoder().decode(data);
 
 interface Item {
+  fileSystemInfo?: { lastModifiedDateTime: string };
   id: string;
   drive: string;
   parent?: string;
@@ -125,6 +126,7 @@ class FakeGraph {
       cTag: `"c-${i.id},${i.version}"`,
       createdDateTime: '2026-01-01T00:00:00Z',
       lastModifiedDateTime: '2026-01-02T00:00:00Z',
+      ...(i.fileSystemInfo ? { fileSystemInfo: i.fileSystemInfo } : {}),
       webUrl: `https://web.example/${i.id}`,
       parentReference: {
         driveId: i.drive,
@@ -231,7 +233,7 @@ class FakeGraph {
       const parent = body.parentReference?.id ?? item.parent;
       const name = body.name ?? item.name;
       if (this.live(parent).some((i) => i !== item && i.name.toLowerCase() === name.toLowerCase())) return fail(409, 'nameAlreadyExists');
-      Object.assign(item, { parent, name });
+      Object.assign(item, { parent, name, ...(body.fileSystemInfo ? { fileSystemInfo: body.fileSystemInfo } : {}) });
       return json(this.meta(item));
     }
     if (rest === '/children' && method === 'GET') {
@@ -692,4 +694,13 @@ test('upload_url 은 업로드 세션 주소와 필요한 헤더를 준다', asy
   await assert.rejects(fs.upload_url('/a.txt', 0), code('EINVAL'));
   await assert.rejects(fs.upload_url('/a.txt', -1), code('EINVAL'));
   await assert.rejects(fs.upload_url('/', 1), code('EISDIR'));
+});
+
+test('utimens 는 fileSystemInfo 만 바꾼다', async () => {
+  const graph = new FakeGraph();
+  graph.add('a', 'x');
+  const fs = adapter(graph);
+  await fs.utimens('/a', '2020-01-01T00:00:00Z');
+  assert.equal((await fs.stat('/a')).mtime, '2020-01-01T00:00:00.000Z');
+  assert.equal(graph.content('a'), 'x');
 });

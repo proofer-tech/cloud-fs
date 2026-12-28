@@ -95,7 +95,7 @@ const isNative = (meta: FileMeta) =>
 /** 부모를 거슬러 올라갈 때 한꺼번에 보내는 요청 수. */
 const PARENT_BATCH = 20;
 
-type Implemented = "copy" | "search" | "export" | "trash_list" | "restore" | "quota";
+type Implemented = "copy" | "utimens" | "search" | "export" | "trash_list" | "restore" | "quota";
 
 export class GoogleDriveAdapter implements RequiredOps, Pick<OptionalOps, Implemented>, ServiceOps {
   private readonly drive: DriveClient;
@@ -266,6 +266,18 @@ export class GoogleDriveAdapter implements RequiredOps, Pick<OptionalOps, Implem
       if ((await this.drive.children(found)).length > 0) throw new VfsError("ENOTEMPTY", path);
       await this.drive.update(found.id, { trashed: true });
       this.forget(parent.id, found.id);
+    });
+  }
+
+  utimens(path: string, mtime: string): Promise<void> {
+    return this.guard(path, async () => {
+      const time = new Date(mtime);
+      if (Number.isNaN(time.getTime())) throw new VfsError("EINVAL", path);
+      const target = await this.follow(await this.entry(path), path);
+      const current = await this.fresh(target.id, path);
+      this.assertWritable(current, path);
+      await this.drive.update(current.id, { modifiedTime: time.toISOString() });
+      if (current.parents?.[0]) this.forget(current.parents[0]);
     });
   }
 

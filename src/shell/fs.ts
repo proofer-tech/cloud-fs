@@ -124,9 +124,42 @@ export class ShellFs {
     this.assertInDrive(from, "EPERM");
     this.assertInDrive(to, "EPERM");
     if (this.mountKey(from) !== this.mountKey(to)) throw new VfsError("EXDEV", formatPath(to));
-    await this.at(from, (ops, inner) => ops.rename(inner, mountPath(to), replace));
-    this.byPath.delete(this.pathKey(from));
-    this.byPath.delete(this.pathKey(to));
+    await this.at(from, async (ops, inner) => {
+      const current = await this.current(from, ops, inner);
+      await ops.rename(inner, mountPath(to), replace);
+      this.byPath.delete(this.pathKey(from));
+      this.byPath.delete(this.pathKey(to));
+      if (current) this.remember(to, await follow(ops, mountPath(to)));
+    });
+  }
+
+  /** 같은 마운트 안의 서버 쪽 복사. 마운트가 다르거나 어댑터에 copy 가 없으면 false 다. */
+  async copy(from: CfsPath, to: CfsPath): Promise<boolean> {
+    this.assertInDrive(from, "EPERM");
+    this.assertInDrive(to, "EPERM");
+    if (this.mountKey(from) !== this.mountKey(to)) return false;
+    return this.at(from, async (ops, inner) => {
+      if (!ops.copy) return false;
+      await ops.copy(inner, mountPath(to));
+      return true;
+    });
+  }
+
+  /** 수정 시각을 바꾼다. 우리가 바꾼 판은 다음 쓰기에서 충돌로 보지 않는다. */
+  async utimens(path: CfsPath, mtime: string): Promise<void> {
+    if (isNullDevice(path)) return;
+    this.assertInDrive(path, "EPERM");
+    await this.at(path, async (ops, inner) => {
+      if (!ops.utimens) throw new VfsError("ENOTSUP", inner, { detail: "this drive cannot set modification times" });
+      const current = await this.current(path, ops, inner);
+      await ops.utimens(inner, mtime);
+      if (current) this.remember(path, await follow(ops, inner));
+    });
+  }
+
+  /** 두 경로가 같은 마운트인지. */
+  sameMount(a: CfsPath, b: CfsPath): boolean {
+    return this.mountKey(a) === this.mountKey(b);
   }
 
   async unlink(path: CfsPath): Promise<void> {
@@ -159,6 +192,12 @@ export class ShellFs {
         cause: error,
       });
     }
+  }
+
+  /** 이번 exec 에서 읽은 판이 아직 현재 판인지. 읽은 적이 없으면 묻지 않는다. */
+  private async current(path: CfsPath, ops: FileSystemOps, inner: string): Promise<boolean> {
+    const known = await this.recall(path, ops, inner);
+    return known !== undefined && known === (await follow(ops, inner)).version;
   }
 
   private assertInDrive(path: CfsPath, code: "EISDIR" | "EEXIST" | "EPERM"): void {

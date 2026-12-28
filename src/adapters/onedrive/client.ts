@@ -20,6 +20,7 @@ export interface DriveItem {
   cTag?: string;
   createdDateTime?: string;
   lastModifiedDateTime?: string;
+  fileSystemInfo?: { lastModifiedDateTime?: string };
   webUrl?: string;
   folder?: object;
   file?: { mimeType?: string; hashes?: { quickXorHash?: string; sha1Hash?: string; sha256Hash?: string } };

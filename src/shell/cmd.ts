@@ -38,6 +38,19 @@ function tokenize(source: string): Token[] {
     return !word && (last === undefined || (last.type === "op" && !/^[<>]/.test(last.op)));
   };
 
+  /** `echo` 는 따옴표를 글자 그대로 낸다(`echo {"a":1} > f`). */
+  const inEcho = () => {
+    const words: string[] = [];
+    for (let at = tokens.length - 1; at >= 0; at--) {
+      const token = tokens[at]!;
+      if (token.type === "op") {
+        if (!/^[<>]/.test(token.op)) break;
+      } else words.unshift((token.word[0]?.kind === "text" ? token.word[0].value : "").toLowerCase());
+    }
+    const echo = (w: string | undefined) => w === "echo" || w === "echo." || w === "echo(";
+    return echo(words[0]) || (words[0] === "if" && words.some(echo));
+  };
+
   while (i < source.length) {
     const c = source[i]!;
     const two = source.slice(i, i + 2);
@@ -49,8 +62,9 @@ function tokenize(source: string): Token[] {
       quoted = false;
       operator("\n", 1);
     } else if (c === '"') {
+      const keep = inEcho();
       quoted = !quoted;
-      text("", true);
+      text(keep ? '"' : "", true);
       i++;
     } else if (quoted) {
       text(c);

@@ -19,12 +19,6 @@ function setup() {
   drive.seed("/docs/.hidden", { data: "" });
   drive.seed("/한글 폴더/보고서.md", { data: "내용\n" });
   const registry = createRegistry();
-  // 쓰기 명령은 이 시험의 대상이 아니라서 시험용으로 둔다.
-  registry.register({
-    names: { posix: ["echo"], cmd: ["echo"], powershell: ["Write-Output"] },
-    raw: true,
-    run: async (call) => (call.stdout.write(`${call.args.join(" ")}\n`), 0),
-  });
   const options: ExecOptions = {
     mounts: staticMounts({ G: drive }),
     registry,

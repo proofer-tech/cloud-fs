@@ -170,7 +170,7 @@ export class DriveClient {
   /** 이름 바꾸기, 옮기기, 휴지통으로 보내기와 꺼내기. */
   update(
     id: string,
-    change: { name?: string; trashed?: boolean },
+    change: { name?: string; trashed?: boolean; modifiedTime?: string },
     move?: { addParents: string; removeParents: string },
   ): Promise<FileMeta> {
     return this.writeMeta("PATCH", `/files/${encodeURIComponent(id)}`, change, move);

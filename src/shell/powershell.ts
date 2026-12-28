@@ -7,6 +7,9 @@ import { literalOf, parseTokens, unsupported, type HeadRule, type Operator, type
 const ESCAPES: Record<string, string> = { n: "\n", t: "\t", r: "\r", "0": "\0" };
 const VARIABLE = /^\$(?:\{((?:env:)?\w+)\}|((?:env:)?\w+|\?))/i;
 // PowerShell 은 둥근 따옴표도 따옴표로 읽는다.
+/** `(Get-Item f).LastWriteTime = 값`. 식 가운데 이 꼴 하나만 받는다(명령어 목록 4절의 시각 갱신). */
+const TOUCH =
+  /^\(\s*(?:Get-Item|gi)\s+(?:-(?:Literal)?Path\s+)?('[^']*'|"[^"$`]*"|[^\s)'"$`]+)\s*\)\.LastWriteTime[ \t]*=[ \t]*(\(\s*Get-Date\s*\)|Get-Date|(?:\[datetime\])?'[^']*'|"[^"$`]*"|[^\s;|()'"$`]+)(?=\s*(?:$|;|\n|&&|\|\|))/i;
 const SINGLE = /['\u2018\u2019]/;
 const DOUBLE = /["\u201c\u201d]/;
 
@@ -126,6 +129,14 @@ function tokenize(source: string): Token[] {
       variable(false);
     } else if (c === "{" && !word) {
       scriptBlock();
+    } else if (c === "(" && !word && tokens.at(-1)?.type !== "word" && TOUCH.test(source.slice(i))) {
+      const [all, path, value] = TOUCH.exec(source.slice(i))!;
+      const unquote = (s: string) => s.replace(/^\[datetime\]/i, "").replace(/^(['"])(.*)\1$/s, "$2");
+      for (const arg of ["Set-LastWriteTime", unquote(path!), /Get-Date/i.test(value!) ? "now" : unquote(value!)]) {
+        text(arg, arg !== "Set-LastWriteTime");
+        flush();
+      }
+      i += all.length;
     } else if (c === "(" || c === ")") {
       throw unsupported("( )");
     } else if (c === "@" && !word && /^@[({'"]/.test(source.slice(i))) {
@@ -187,4 +198,17 @@ const assignment: HeadRule = (tokens, at, command) => {
   return next;
 };
 
-export const parsePowerShell = (source: string): Script => parseTokens(tokenize(source), assignment);
+/** 명령 자리의 따옴표 문자열은 값이다(`'x' | Set-Content f`). */
+const literalValue: HeadRule = (tokens, at, command) => {
+  const token = tokens[at]!;
+  if (command.words.length === 0 && token.type === "word" && token.word[0]?.kind === "text" && token.word[0].quoted) {
+    command.words.push([{ kind: "text", value: "Write-Output", quoted: false }]);
+  }
+  return at;
+};
+
+export const parsePowerShell = (source: string): Script =>
+  parseTokens(tokenize(source), (tokens, at, command) => {
+    const next = assignment(tokens, at, command);
+    return next === at ? literalValue(tokens, at, command) : next;
+  });

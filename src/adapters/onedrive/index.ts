@@ -81,7 +81,7 @@ interface Place {
   found?: DriveItem;
 }
 
-type Implemented = "copy" | "symlink" | "readlink" | "search" | "export" | "trash_list" | "restore" | "quota";
+type Implemented = "copy" | "utimens" | "symlink" | "readlink" | "search" | "export" | "trash_list" | "restore" | "quota";
 
 export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implemented>, ServiceOps {
   private readonly graph: GraphClient;
@@ -243,6 +243,19 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
       if (!found.folder) throw new VfsError("ENOTDIR", path);
       if ((await this.graph.children(this.driveId, found.id)).length > 0) throw new VfsError("ENOTEMPTY", path);
       await this.trash(found);
+    });
+  }
+
+  utimens(path: string, mtime: string): Promise<void> {
+    return this.guard(path, async () => {
+      const time = new Date(mtime);
+      if (Number.isNaN(time.getTime())) throw new VfsError("EINVAL", path);
+      const item = await this.entry(path);
+      this.assertNotShortcut(item, path);
+      // 서버가 정하는 lastModifiedDateTime 은 못 바꾸므로 클라이언트가 정하는 fileSystemInfo 를 바꾼다.
+      await this.graph.json("PATCH", itemPath(this.driveId, item.id), {
+        fileSystemInfo: { lastModifiedDateTime: time.toISOString() },
+      });
     });
   }
 
@@ -670,7 +683,7 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
       name: isRoot ? "" : item.name,
       kind,
       size: kind === "file" ? (item.size ?? 0) : 0,
-      mtime: item.lastModifiedDateTime ?? new Date(0).toISOString(),
+      mtime: item.fileSystemInfo?.lastModifiedDateTime ?? item.lastModifiedDateTime ?? new Date(0).toISOString(),
       ctime: item.createdDateTime ?? new Date(0).toISOString(),
       version: versionOf(item),
       ...(hash ? { hash } : {}),

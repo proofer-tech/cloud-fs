@@ -25,6 +25,7 @@ interface File {
   trashed: boolean;
   target?: string;
   canEdit: boolean;
+  modifiedTime?: string;
 }
 
 /** 어댑터가 부르는 만큼만 흉내 내는 Drive API. */
@@ -78,7 +79,7 @@ class FakeDrive {
       explicitlyTrashed: f.trashed,
       webViewLink: `https://drive.example/${f.id}`,
       createdTime: '2026-01-01T00:00:00.000Z',
-      modifiedTime: '2026-01-02T00:00:00.000Z',
+      modifiedTime: f.modifiedTime ?? '2026-01-02T00:00:00.000Z',
       capabilities: { canEdit: f.canEdit },
       ...(native ? {} : { size: String(f.data.length), md5Checksum: `md5-${f.version}` }),
       ...(f.target ? { shortcutDetails: { targetId: f.target } } : {}),
@@ -578,4 +579,13 @@ test('어댑터 코드에 영구 삭제와 권한 호출이 없다', async () =>
     const source = await readFile(new URL(name, dir), 'utf8');
     assert.doesNotMatch(source, /DELETE|emptyTrash|\/trash\b|\/permissions/, name);
   }
+});
+
+test('utimens 는 modifiedTime 만 바꾼다', async () => {
+  const drive = new FakeDrive();
+  const file = drive.add('a.txt', 'text/plain', 'root', { text: 'a' });
+  const fs = new GoogleDriveAdapter({ root: { name: 'My Drive' }, accessToken: async () => 'token', fetch: drive.fetch });
+  await fs.utimens('/a.txt', '2020-01-01T00:00:00Z');
+  assert.equal((await fs.stat('/a.txt')).mtime, '2020-01-01T00:00:00.000Z');
+  assert.equal(file.data.toString(), 'a');
 });
