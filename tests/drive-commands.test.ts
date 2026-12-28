@@ -114,6 +114,38 @@ test('PowerShell: New-PSDrive, Get-PSDrive, Remove-PSDrive', async () => {
   assert.equal(await s.out('Get-PSDrive', 'powershell'), '');
 });
 
+test('findmnt, df, mountvol 은 현재 워크스페이스의 마운트 목록을 보인다', async () => {
+  const s = await setup();
+  assert.equal(await s.out('findmnt'), '');
+  assert.equal(await s.out('mountvol', 'cmd'), '');
+  await s.approve('mount gdrive G:');
+  await s.approve('mount -o ro "gdrive:팀/자료" S:');
+  s.drive('My Drive').seed('/a.txt', { data: 'a\n' });
+
+  assert.match(await s.out('findmnt'), /^TARGET +SOURCE +FSTYPE +OPTIONS\nG: +gdrive:My Drive +gdrive +rw,.*\nS: +gdrive:팀\/자료 +gdrive +ro,.*\n$/);
+  assert.match(await s.out('findmnt -n /s'), /^S: [^\n]*\n$/);
+  assert.equal(JSON.parse(await s.out('findmnt -J')).length, 2);
+  assert.equal((await s.run('findmnt Z:')).exitCode, 1);
+
+  assert.match(await s.out('df -h'), /^Filesystem +Size +Used +Avail +Use% +Mounted on\ngdrive:My Drive +- +- +- +- +G:\ngdrive:팀\/자료 .* S:\n$/);
+  assert.match(await s.out('df -T /g/a.txt'), /^Filesystem +Type [^\n]*\ngdrive:My Drive +gdrive [^\n]*G:\n$/);
+  assert.equal(JSON.parse(await s.out('cd /s; df --json .')).length, 1);
+  const missing = await s.run('df /g/none /s');
+  assert.equal(missing.exitCode, 1);
+  assert.match(missing.stderr, /No such file or directory/);
+  assert.match(missing.out, / S:\n$/);
+
+  const volumes = '    gdrive:My Drive\n        G:\\\n\n    gdrive:팀/자료\n        S:\\\n\n';
+  assert.equal(await s.out('mountvol', 'cmd'), volumes);
+  assert.equal(await s.out('mountvol', 'powershell'), volumes);
+  assert.equal((await s.run('mountvol G: /d', 'cmd')).exitCode !== 0, true);
+  assert.match(await s.out('findmnt'), /G:/);
+
+  // 다른 워크스페이스에서는 그 워크스페이스의 표만 보인다.
+  await s.out('cfs team create proofer');
+  assert.equal(await s.out('cfs ws use proofer > /dev/null; findmnt; mountvol'), '');
+});
+
 test('cfs ws 와 팀 관리: 문자는 워크스페이스마다 따로다', async () => {
   const s = await setup();
   await s.approve('mount gdrive G:');

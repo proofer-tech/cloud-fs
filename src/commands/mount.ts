@@ -1,4 +1,5 @@
-// 마운트 표 명령(`명령어-목록` 10절): mount, umount, net use, subst, Get-PSDrive, New-PSDrive, Remove-PSDrive.
+// 마운트 표 명령(`명령어-목록` 10절): mount, umount, findmnt, df, net use, subst, mountvol, Get-PSDrive, New-PSDrive,
+// Remove-PSDrive.
 // 모두 같은 표를 다루고, 마운트는 서비스 로그인 링크를 돌려준다. 동의를 마치면 표에 들어간다.
 //
 // 원본 표기는 `<서비스>[:<공유 드라이브>/<폴더>]` 이고, `<서비스>:/<폴더>` 는 내 드라이브 안의 폴더다.
@@ -134,7 +135,71 @@ async function umount(call: Invocation): Promise<number> {
   return status;
 }
 
-// cmd: net use, subst. posix 와 PowerShell 에서도 같은 꼴로 받는다.
+// posix: findmnt, df. 목록만 보인다. 인자를 주면 그 드라이브만 남긴다.
+
+function onlyType(call: Invocation, list: DriveInfo[]): DriveInfo[] {
+  const type = call.value("type");
+  return type === undefined ? list : list.filter((d) => d.service === type);
+}
+
+/** 머리글을 포함한 표를 칸 너비에 맞춰 쓴다. */
+function writeTable(call: Invocation, rows: string[][]): void {
+  const widths = rows[0]?.map((_, i) => Math.max(...rows.map((row) => row[i]!.length))) ?? [];
+  for (const row of rows) call.stdout.write(`${row.map((cell, i) => cell.padEnd(widths[i]!)).join("  ").trimEnd()}\n`);
+}
+
+async function findmnt(call: Invocation): Promise<number> {
+  const { json, args } = takeJson(call);
+  if (args.length > 1) throw new UsageError(`findmnt: extra operand '${args[1]}'`);
+  let list = onlyType(call, await drives(call));
+  if (args[0] !== undefined) {
+    const key = target(args[0]);
+    list = list.filter((d) => d.drive === key);
+    if (list.length === 0) throw new VfsError("ENOENT", args[0]);
+  }
+  if (json) writeJson(call, list);
+  else if (list.length > 0) {
+    const rows = list.map((d) => [shownName(d.drive), `${d.service}:${d.root}`, d.service, flags(d)]);
+    writeTable(call, call.has("noheadings") ? rows : [["TARGET", "SOURCE", "FSTYPE", "OPTIONS"], ...rows]);
+  }
+  return 0;
+}
+
+/** 용량 칸은 `-` 다. 남은 용량(계정 할당량)은 `명령어-목록` 에서 1단계가 아니다. */
+async function df(call: Invocation): Promise<number> {
+  const { json, args } = takeJson(call);
+  const all = await drives(call);
+  let status = 0;
+  let list = all;
+  if (args.length > 0) {
+    list = [];
+    for (const arg of args) {
+      try {
+        const path = call.resolve(arg);
+        await call.fs.stat(path);
+        // 가상 루트(`/`)는 모든 마운트를 담는다.
+        list.push(...(path.drive === null ? all : all.filter((d) => d.drive === path.drive)));
+      } catch (error) {
+        call.report(error, arg);
+        status = 1;
+      }
+    }
+    if (list.length === 0) return status;
+  }
+  list = onlyType(call, list);
+  if (json) writeJson(call, list);
+  else {
+    const typed = call.has("printtype");
+    const row = (source: string, type: string, rest: string[]) => [source, ...(typed ? [type] : []), ...rest];
+    writeTable(call, [
+      row("Filesystem", "Type", ["Size", "Used", "Avail", "Use%", "Mounted on"]),
+      ...list.map((d) => row(`${d.service}:${d.root}`, d.service, ["-", "-", "-", "-", shownName(d.drive)])),
+    ]);
+  }
+  return status;
+}
+
+// cmd: net use, subst, mountvol. posix 와 PowerShell 에서도 같은 꼴로 받는다.
 
 /** `/d`, `/ro` 같은 스위치와 나머지를 나눈다. `/g` 처럼 드라이브를 가리키는 경로는 인자다. */
 function switches(args: readonly string[]) {
@@ -214,6 +279,18 @@ async function subst(call: Invocation): Promise<number> {
     return 0;
   }
   return requestMount(call, { ...source(from!), drive: target(drive), mode, hidePrivate, isDefault });
+}
+
+/** 목록만 보인다. 볼륨 GUID 가 없어 원본 표기를 그 자리에 쓴다. 마운트를 바꾸는 꼴은 받지 않는다. */
+async function mountvol(call: Invocation): Promise<number> {
+  const { rest, delete: remove, mode, hidePrivate, isDefault } = switches(call.args);
+  if (rest.length > 0 || remove || mode !== undefined || hidePrivate !== undefined || isDefault !== undefined) {
+    throw new UsageError("mountvol only lists drives; use net use or subst to change them");
+  }
+  const list = await drives(call);
+  if (wantsJson(call)) writeJson(call, list);
+  else for (const d of list) call.stdout.write(`    ${d.service}:${d.root}\n        ${shownName(d.drive)}\\\n\n`);
+  return 0;
 }
 
 // PowerShell: Get-PSDrive, New-PSDrive, Remove-PSDrive
@@ -299,9 +376,35 @@ export function registerMount(registry: CommandRegistry): void {
     run: mount,
   });
   registry.register({ names: { posix: ["umount"] }, run: umount });
+  registry.register({
+    names: { posix: ["findmnt"] },
+    options: [
+      { key: "type", posix: ["-t", "--types"], value: true },
+      flag("noheadings", "-n", "--noheadings"),
+      flag("list", "-l", "--list"),
+      { key: "json", posix: ["-J", "--json"] },
+    ],
+    run: findmnt,
+  });
+  registry.register({
+    names: { posix: ["df"] },
+    options: [
+      { key: "type", posix: ["-t", "--type"], value: true },
+      flag("printtype", "-T", "--print-type"),
+      // 용량을 보이지 않아 단위 옵션은 받기만 한다.
+      flag("human", "-h", "--human-readable"),
+      flag("si", "-H", "--si"),
+      flag("kilo", "-k"),
+      flag("portability", "-P", "--portability"),
+      flag("all", "-a", "--all"),
+      JSON_OPTION,
+    ],
+    run: df,
+  });
   const everywhere = (name: string) => ({ posix: [name], cmd: [name], powershell: [name] });
   registry.register({ names: everywhere("net"), raw: true, noGlob: true, run: net });
   registry.register({ names: everywhere("subst"), raw: true, noGlob: true, run: subst });
+  registry.register({ names: everywhere("mountvol"), raw: true, noGlob: true, run: mountvol });
   registry.register({
     names: { powershell: ["Get-PSDrive"] },
     options: [
