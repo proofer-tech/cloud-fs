@@ -29,7 +29,8 @@ export const CMD: Scenario[] = [
   same("if exist nope (echo no) else (echo yes)"),
   same("if exist a.txt (cd sub && cd) else echo none"),
   same("(echo one& echo two)>out.txt && type out.txt"),
-  same("(echo one& echo two) | sort /r"),
+  // 실제 cmd 는 파이프에 넣은 블록을 다시 조립해 돌려 echo 줄 끝에 공백이 붙는다.
+  same("(echo one& echo two) | sort /r", { normalize: (out) => out.replace(/ +$/gm, "") }),
   same("if exist nope echo a & echo b"),
   same("if exist nope (echo a) else if exist a.txt (echo b) else (echo c)"),
   same("for %I in (a b) do @(if %I==a (echo first) else (echo %I))"),
