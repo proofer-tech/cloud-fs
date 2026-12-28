@@ -427,7 +427,10 @@ async function tree(call: Invocation): Promise<number> {
         continue;
       }
       if (!json) call.stdout.write(windows ? `Folder PATH listing\n${formatPath(path, "cmd")}\n` : `${arg}\n`);
-      found.push({ ...entryJson(path, stat), contents: await visit(path, arg, "", 1) });
+      const contents = await visit(path, arg, "", 1);
+      // tree 2.x 는 항목이 있는 시작 폴더도 폴더 수에 넣는다.
+      if (!windows && contents.length > 0) total.dirs++;
+      found.push({ ...entryJson(path, stat), contents });
     } catch (error) {
       call.report(error, arg);
       status = windows ? 1 : 2;

@@ -6,7 +6,8 @@
   "description": "Remote MCP server that exposes cloud drives through a filesystem interface",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test tests/*.test.ts"
+    "test": "node --import tsx --test tests/*.test.ts",
+    "test:conformance": "node --import tsx --test tests/conformance/conformance.test.ts"
   },
   "engines": {
     "node": "22.x"

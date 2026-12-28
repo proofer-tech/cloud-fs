@@ -55,7 +55,7 @@ test("목록과 트리", async () => {
   assert.equal(await out("ls -a docs"), ".\n..\n.hidden\na.md\nsub\n");
   assert.equal(await out("ls -R --color=auto docs"), "docs:\na.md\nsub\n\ndocs/sub:\nb.txt\n");
   assert.match(await out("ls -l docs/a.md"), /^-rw-r--r-- 1 cfs cfs 17 \w{3} [ \d]\d \d\d:\d\d docs\/a\.md\n$/);
-  assert.equal(await out("tree docs"), "docs\n├── a.md\n└── sub\n    └── b.txt\n\n1 directory, 2 files\n");
+  assert.equal(await out("tree docs"), "docs\n├── a.md\n└── sub\n    └── b.txt\n\n2 directories, 2 files\n");
   assert.match(await out("dir docs", "cmd"), /Directory of G:\\docs\n\n.*\.hidden\n.* 17 a\.md\n.*<DIR> +sub\n +2 File\(s\) +17 bytes\n/s);
   assert.equal(await out("dir /s /b docs\\*.txt", "cmd"), "G:\\docs\\sub\\b.txt\n");
   assert.equal(await out("tree /f docs", "cmd"), "Folder PATH listing\nG:\\docs\n├───.hidden\n├───a.md\n└───sub\n    └───b.txt\n");

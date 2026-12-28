@@ -1,0 +1,34 @@
+# 1단계 명령을 실제 bash, cmd, PowerShell 과 비교한다. 비교할 셸이 없으면 건너뛰지 않고 실패한다.
+name: conformance
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  conformance:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            shells: posix,powershell
+          - os: windows-latest
+            shells: cmd,powershell
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y tree
+      - run: npm ci
+      - run: npm run test:conformance
+        env:
+          CFS_CONFORMANCE_SHELLS: ${{ matrix.shells }}

@@ -147,7 +147,7 @@ async function fileHash(call: Invocation): Promise<number> {
 }
 
 export function registerHash(registry: CommandRegistry): void {
-  for (const algorithm of ["md5", "sha1", "sha256"]) {
+  for (const algorithm of ALGORITHMS) {
     registry.register({
       names: { posix: [`${algorithm}sum`] },
       options: [
