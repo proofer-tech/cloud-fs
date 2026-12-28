@@ -92,7 +92,8 @@ async function getContent(call: Invocation): Promise<number> {
       const lines = splitLines(data);
       data = concat(lines.slice(Math.max(0, lines.length - count(tail, "Tail"))));
     }
-    call.stdout.write(data);
+    if (call.has("raw")) call.stdout.writeString(data, data);
+    else call.stdout.write(data);
     // 줄 단위 출력이라 끝 줄바꿈이 붙는다. `-Raw` 와 바이너리는 그대로다.
     if (!call.has("raw") && data.length > 0 && data.at(-1) !== 10 && !data.includes(0)) call.stdout.write(newline);
   }

@@ -2,6 +2,7 @@
 // 객체 하나(`$_`)를 값으로 바꾸는 식만 받는다. 명령은 `(Get-Date)` 하나뿐이고 문장과 대입은 없다.
 
 import { segmentRegExp } from "./glob.js";
+import type { Output } from "./io.js";
 import { formatValue, getProperty, type PsObject } from "./objects.js";
 import { UsageError } from "./registry.js";
 
@@ -20,6 +21,14 @@ export function toText(value: unknown): string {
   if (Array.isArray(value)) return value.map(toText).join(" ");
   if (isObject(value)) return value.text ?? String(getProperty(value, "FullName") ?? formatValue(Object.values(value.properties)[0]));
   return formatValue(value);
+}
+
+/** 값 하나를 흐르게 한다. 글자는 줄로, 숫자와 시각은 타입을 지닌 객체로 나간다. */
+export function writeValue(out: Output, value: unknown): void {
+  if (Array.isArray(value)) for (const v of value) writeValue(out, v);
+  else if (typeof value === "string") out.writeString(value);
+  else if (isObject(value)) out.writeObject(value);
+  else if (value !== undefined && value !== null) out.writeObject({ properties: {}, text: formatValue(value), value });
 }
 
 export function truthy(value: unknown): boolean {
@@ -80,7 +89,21 @@ function regexp(pattern: string, flags: string): RegExp {
   }
 }
 
+/** .NET 의 `$0`, `${1}`, `${이름}` 을 JS 의 치환 표기로 바꾼다. */
+function replacement(to: string, pattern: string): string {
+  return to.replace(/\$\$|\$0(?!\d)|\$\{(\w+)\}/g, (found, name?: string) => {
+    if (found === "$$") return found;
+    if (name === undefined || name === "0") return "$&";
+    // 두 자리로 적어야 뒤의 숫자와 붙지 않는다.
+    if (/^\d{1,2}$/.test(name)) return `$${name.padStart(2, "0")}`;
+    return pattern.includes(`(?<${name}>`) ? `$<${name}>` : found;
+  });
+}
+
 const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : value === null || value === undefined ? [] : [value]);
+
+/** 왼쪽이 배열이면 원소마다 적용한다. */
+const each = (value: unknown, change: (value: unknown) => unknown) => (Array.isArray(value) ? value.map(change) : change(value));
 
 type Operator = (a: unknown, b: unknown, cased: boolean) => unknown;
 
@@ -104,9 +127,15 @@ const WHOLE: Record<string, Operator> = {
   notin: (a, b, c) => !WHOLE["contains"]!(b, a, c),
   replace: (a, b, c) => {
     const [pattern, to = ""] = list(b);
-    return toText(a).replace(regexp(toText(pattern), c ? "g" : "gi"), toText(to));
+    const source = toText(pattern);
+    const search = regexp(source, c ? "g" : "gi");
+    const text = replacement(toText(to), source);
+    return each(a, (v) => toText(v).replace(search, text));
   },
-  split: (a, b, c) => toText(a).split(regexp(toText(list(b)[0]), c ? "" : "i")),
+  split: (a, b, c) => {
+    const separator = regexp(toText(list(b)[0]), c ? "" : "i");
+    return list(each(a, (v) => toText(v).split(separator))).flat();
+  },
   join: (a, b) => list(a).map(toText).join(toText(b)),
 };
 
@@ -234,8 +263,18 @@ class Parser {
   private at = 0;
   /** 메서드 인자에서는 `,` 가 배열이 아니라 인자를 나눈다. */
   private commas = true;
+  /** 괄호 밖의 줄바꿈에서 식이 끝나는지. 스크립트 블록 안이 아니라 명령줄에 적은 식이다. */
+  private inline = false;
 
   constructor(private readonly source: string) {}
+
+  /** source 의 at 부터 left 뒤에 이어지는 연산자들. 읽을 수 있는 곳까지만 읽는다. */
+  operators(at: number, left: PsExpression): { evaluate: PsExpression; end: number } {
+    this.at = at;
+    this.inline = true;
+    const evaluate = this.or(left);
+    return { evaluate, end: this.at };
+  }
 
   parse(): PsExpression {
     this.space();
@@ -301,6 +340,11 @@ class Parser {
   }
 
   private space(): void {
+    this.take(this.inline ? /^([ \t\r]|`\r?\n)+/ : /^(\s|`\r?\n)+/);
+  }
+
+  /** 이항 연산자와 `,` 뒤에서는 줄을 바꿔도 식이 이어진다. */
+  private wrap(): void {
     this.take(/^(\s|`\r?\n)+/);
   }
 
@@ -311,17 +355,20 @@ class Parser {
 
   /** 괄호 안의 식. */
   private group(commas: boolean): PsExpression {
-    const before = this.commas;
+    const { commas: before, inline } = this;
     this.commas = commas;
+    this.inline = false;
     const value = this.or();
     this.commas = before;
+    this.inline = inline;
     return value;
   }
 
-  private or(): PsExpression {
-    let left = this.comparison();
+  private or(first?: PsExpression): PsExpression {
+    let left = this.comparison(first);
     for (let found; (found = this.token(/^-(and|or|xor)\b/i)); ) {
       const a = left;
+      this.wrap();
       const b = this.comparison();
       const op = found[1]!.toLowerCase();
       // PowerShell 의 -and, -or, -xor 는 우선순위가 같고 왼쪽부터 묶인다.
@@ -332,13 +379,14 @@ class Parser {
     return left;
   }
 
-  private comparison(): PsExpression {
-    let left = this.sum();
+  private comparison(first?: PsExpression): PsExpression {
+    let left = first ?? this.sum();
     for (;;) {
       this.space();
       const found = /^-([a-z]+)\b/i.exec(this.rest());
       if (!found || !isOperator(found[1]!)) return left;
       this.at += found[0].length;
+      this.wrap();
       const a = left;
       const b = this.sum();
       const name = found[1]!;
@@ -377,7 +425,10 @@ class Parser {
   private array(): PsExpression {
     const first = this.unary();
     const items = [first];
-    while (this.commas && this.token(/^,/)) items.push(this.unary());
+    while (this.commas && this.token(/^,/)) {
+      this.wrap();
+      items.push(this.unary());
+    }
     return items.length === 1 ? first : (s) => items.map((item) => item(s));
   }
 
@@ -548,3 +599,6 @@ export function parseBlock(text: string): PsExpression {
 export function parseTable(text: string): Map<string, PsExpression | { block: string }> {
   return new Parser(text).table();
 }
+
+/** 명령줄의 `( 명령 )` 뒤에 붙은 `-replace 'a','b'`. 명령의 출력은 `item` 으로 받는다. */
+export const parseOperators = (source: string, at: number) => new Parser(source).operators(at, (s) => s.item);

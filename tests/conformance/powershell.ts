@@ -41,7 +41,9 @@ export const POWERSHELL: Scenario[] = [
   same("Get-Content num.txt | Out-File o.txt"),
   same("Get-Content num.txt | Tee-Object t.txt"),
   same("Get-Content num.txt | Out-Null"),
-  same("(Get-Content a.txt) -replace 'beta','BETA' | Set-Content a.txt", { todo: "f7dd9185 괄호 식" }),
+  same("(Get-Content a.txt) -replace 'beta','BETA' | Set-Content a.txt"),
+  same("(Get-Content a.txt) -replace '(\\w)a$','${1}A-$0'; (Get-Content a.txt) -join ','"),
+  same("(Get-Content a.txt -Raw) -replace 'a\\r?\\nb','+' | Set-Content a.txt -NoNewline"),
   same("New-Item empty.txt | Out-Null; New-Item -ItemType Directory d1 | Out-Null"),
   // 리눅스 pwsh 의 mkdir 은 /usr/bin/mkdir 이라 윈도우의 mkdir 과 같은 뜻의 cmdlet 으로 부른다.
   same("mkdir d2/d3 | Out-Null", { real: "New-Item -ItemType Directory -Force d2/d3 | Out-Null" }),

@@ -87,6 +87,43 @@ test("쓰기: PowerShell", async () => {
   assert.notEqual((await drive.stat("/docs/a.md")).mtime, "2021-02-03T04:05:06.000Z");
 });
 
+test("PowerShell 괄호 식: 읽은 내용을 바꿔 제자리에 쓴다", async () => {
+  const { out, read, sh, drive } = setup();
+  const ps = (command: string) => out(command, "powershell");
+  drive.seed("/docs/l.txt", { data: "alpha\nbeta\nBeta 2\n" });
+  await ps("(Get-Content l.txt) -replace 'beta','BETA' | Set-Content l.txt");
+  assert.equal(await read("/docs/l.txt"), "alpha\nBETA\nBETA 2\n");
+  // 연산자를 이어 붙이고, 줄을 바꾸고, 변수와 묶음 참조를 쓴다.
+  await ps("$to = 'x'; (gc l.txt) -creplace 'beta', 'no' `\n -replace '^(\\w)(\\w+)',\n \"`${2}$to`$1\" |\n sc l.txt; Write-Output done");
+  assert.equal(await read("/docs/l.txt"), "lphaxa\nETAxB\nETAxB 2\n");
+  await ps("Set-Content l.txt a1, b2");
+  assert.equal(await ps("(gc l.txt) -replace '(\\w)(\\d)','$2-${1}0-$0'\n(gc l.txt) -match 'b'; (gc l.txt) -join ','"), "1-a0-a1\n2-b0-b2\nb2\na1,b2\n");
+  assert.equal(await ps("((gc l.txt) -replace 'a','(') -replace '\\(',')' # 끝"), ")1\nb2\n");
+  assert.equal(await ps("(gci sub | select -exp Name) -replace 'b\\.','c.'"), "c.txt\n");
+  // `-Raw` 는 줄로 나누지 않는다. 문자열 하나라 Set-Content 가 줄바꿈을 하나 붙인다.
+  await ps("(gc l.txt -Raw) -replace '1\\nb','+' | Set-Content l.txt -NoNewline");
+  assert.equal(await read("/docs/l.txt"), "a+2\n");
+  await ps("(gc l.txt -Raw) -replace 'a','A' | Set-Content l.txt; (gc l.txt) -replace 'A','B' > r.txt");
+  assert.equal(await read("/docs/l.txt"), "A+2\n\n");
+  assert.equal(await read("/docs/r.txt"), "B+2\n\n");
+  await ps("Write-Output a b | sc -NoNewline r.txt; gc -Raw l.txt | Out-File -NoNewline l2.txt");
+  assert.deepEqual([await read("/docs/r.txt"), await read("/docs/l2.txt")], ["ab", "A+2\n\n"]);
+
+  // 읽지 못했거나 식이 틀리면 뒤 명령이 원본을 비우지 않는다.
+  for (const bad of ["(gc nope) -replace 'a','b' | sc l.txt", "(gc l.txt) -replace '(','b' | sc l.txt"]) {
+    const result = await sh(bad, "powershell");
+    assert.deepEqual([result.exitCode, result.out], [1, ""], bad);
+    assert.notEqual(result.stderr, "", bad);
+    assert.equal(await read("/docs/l.txt"), "A+2\n\n", bad);
+  }
+  for (const bad of ["(gc l.txt)", "(gc l.txt", "(gc l.txt) -replace", "(gc l.txt) -replace a", "(gc l.txt) -replace 'a','b' c", "(1) -replace 'a','b'",
+    "(gc l.txt; gc r.txt) -replace 'a','b'", "gc l.txt | (gc r.txt) -replace 'a','b'"]) {
+    const result = await sh(bad, "powershell");
+    assert.deepEqual([result.exitCode, result.out], [1, ""], bad);
+    assert.match(result.stderr, /^ParserError: /, bad);
+  }
+});
+
 test("touch", async () => {
   const { out, read, drive, sh, gone } = setup();
   await out("touch new a.md");

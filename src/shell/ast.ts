@@ -1,5 +1,7 @@
 // 방언 파서가 만들고 실행기가 돌리는 구문 트리.
 
+import type { PsExpression } from "./psexpr.js";
+
 export type WordPart =
   | { kind: "text"; value: string; quoted: boolean }
   | { kind: "var"; name: string; quoted: boolean };
@@ -23,6 +25,8 @@ export interface SimpleCommand {
   block?: Script;
   /** cmd 의 `if`. words 는 `if` 와 조건까지다. */
   branch?: { then: Script; else?: Script };
+  /** PowerShell 의 `( 명령 ) -replace ...`. source 의 출력을 `$_` 로 넣어 식을 계산한다. words 는 비어 있다. */
+  expression?: { source: Script; evaluate: PsExpression };
 }
 
 export interface ForLoop {

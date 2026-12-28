@@ -107,7 +107,7 @@ function tokenize(source: string): Token[] {
       const token = tokens[at]!;
       if (token.type === "word") {
         if (targets || !redirected(at - 1)) words.unshift(token.word);
-      } else if (!/^[<>]/.test(token.op)) break;
+      } else if (token.type !== "op" || !/^[<>]/.test(token.op)) break;
     }
     return words;
   };

@@ -8,7 +8,9 @@ export type Token =
   /** joined 는 앞 단어와 `,` 로 이어졌다는 뜻이다(PowerShell 배열 인자). */
   | { type: "word"; word: Word; joined?: boolean }
   /** fd `*` 는 PowerShell 의 `*>` 다. */
-  | { type: "op"; op: Operator; fd?: number | "*" };
+  | { type: "op"; op: Operator; fd?: number | "*" }
+  /** PowerShell 의 괄호 식 하나. */
+  | { type: "expression"; expression: NonNullable<SimpleCommand["expression"]> };
 
 /**
  * 명령 안의 단어 자리에서 방언 고유 문법(대입, 예약어)을 먼저 본다.
@@ -69,8 +71,14 @@ export function parseTokens(tokens: Token[], head?: HeadRule): Script {
     const result: SimpleCommand = { assignments: [], words: [], redirects: [] };
     for (;;) {
       const token = tokens[at];
-      // 닫은 블록이나 `if` 뒤에는 리다이렉트만 올 수 있다.
-      if (token?.type === "word" && (result.block || result.branch)) throw near();
+      // 닫은 블록이나 `if`, 괄호 식 뒤에는 리다이렉트만 올 수 있다.
+      if (token?.type === "word" && (result.block || result.branch || result.expression)) throw near();
+      if (token?.type === "expression") {
+        if (result.expression || result.assignments.length + result.words.length + result.redirects.length > 0) throw near();
+        at++;
+        result.expression = token.expression;
+        continue;
+      }
       if (token?.type === "op" && token.op === "(" && result.words.length === 0 && !result.loop && !result.block) {
         at++;
         result.block = list();
@@ -92,7 +100,7 @@ export function parseTokens(tokens: Token[], head?: HeadRule): Script {
         break;
       }
     }
-    if (!result.loop && !result.block && result.assignments.length + result.words.length + result.redirects.length === 0) throw near();
+    if (!result.loop && !result.block && !result.expression && result.assignments.length + result.words.length + result.redirects.length === 0) throw near();
     return result;
   };
 
@@ -101,7 +109,9 @@ export function parseTokens(tokens: Token[], head?: HeadRule): Script {
     while (peekOp() === "|") {
       at++;
       skipNewlines();
-      commands.push(command());
+      const next = command();
+      if (next.expression) throw new ShellSyntaxError("Expressions are only allowed as the first element of a pipeline.");
+      commands.push(next);
     }
     return commands;
   };

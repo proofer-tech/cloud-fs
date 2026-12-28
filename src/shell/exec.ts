@@ -6,13 +6,14 @@ import type { Control } from "./control.js";
 import { ShellSyntaxError, type ForLoop, type Pipeline, type Script, type SimpleCommand, type Word } from "./ast.js";
 import { parseCmd } from "./cmd.js";
 import { detectDialect } from "./detect.js";
-import { expandValue, expandWord, globText, type ExpandContext } from "./expand.js";
+import { expandValue, expandWord, globText, lookupVariable, type ExpandContext } from "./expand.js";
 import { isNullDevice, ShellFs, type Conflict, type Mounts } from "./fs.js";
 import { escapeGlob } from "./glob.js";
 import { Input, Output } from "./io.js";
 import { iterate } from "./forloop.js";
 import { parsePosix } from "./posix.js";
 import { parsePowerShell } from "./powershell.js";
+import { writeValue } from "./psexpr.js";
 import {
   parseOptions,
   takesValue,
@@ -144,7 +145,10 @@ async function runPipeline(run: Run, pipeline: Pipeline, state: ShellState, stre
     // bash 처럼 파이프의 각 명령은 cwd 와 변수를 따로 가진다.
     status = await runCommand(run, command, copyState(state), { stdin, stdout, stderr: streams.stderr });
     // PowerShell 의 객체가 그대로 넘어가게 출력 통째를 준다.
-    if (!last) stdin = new Input(stdout);
+    if (last) break;
+    // 괄호 안의 읽기나 식이 실패하면 멈춘다. 이어 가면 `Set-Content` 가 원본을 빈 내용으로 덮는다.
+    if (command.expression && status !== 0 && stdout.empty) break;
+    stdin = new Input(stdout);
   }
   state.status = status;
 }
@@ -290,6 +294,11 @@ async function runCommand(run: Run, command: SimpleCommand, state: ShellState, s
     return await close(run, sinks, streams.stderr, state.status);
   }
 
+  if (command.expression) {
+    status = await runExpression(run, command.expression, context, inner);
+    return await close(run, sinks, streams.stderr, status);
+  }
+
   const body = (script: Script) => async () => {
     await runScript(run, script, state, inner);
     enter(run, state);
@@ -314,6 +323,42 @@ async function runCommand(run: Run, command: SimpleCommand, state: ShellState, s
     }
   }
   return await close(run, sinks, streams.stderr, status);
+}
+
+/** `( 명령 ) -replace ...`. 명령을 끝까지 돌려 모은 출력에 식을 적용한다. */
+async function runExpression(
+  run: Run,
+  { source, evaluate }: NonNullable<SimpleCommand["expression"]>,
+  context: ExpandContext,
+  streams: Streams,
+): Promise<number> {
+  const { state } = context;
+  const collected = new Output();
+  await runScript(run, source, state, { ...streams, stdout: collected });
+  enter(run, state);
+  if (state.status !== 0 && collected.empty) return state.status;
+  try {
+    writeValue(streams.stdout, evaluate({ item: collectedValue(collected), variable: (name) => lookupVariable(name, context) }));
+  } catch (error) {
+    const failed = describe(run, error, "cfs");
+    streams.stderr.write(failed.stderr);
+    return failed.exitCode;
+  }
+  return state.status;
+}
+
+/** 명령의 출력을 PowerShell 값으로 읽는다. 하나면 그 값, 여럿이면 배열, 없으면 undefined 다. */
+function collectedValue(output: Output): unknown {
+  const decoder = new TextDecoder();
+  const single = output.string();
+  if (single) return decoder.decode(single);
+  const lines = () => {
+    const all = decoder.decode(output.bytes()).split(/\r?\n/);
+    if (all.at(-1) === "") all.pop();
+    return all;
+  };
+  const items: unknown[] = output.objects()?.map((o) => ("value" in o ? o.value : o)) ?? lines();
+  return items.length > 1 ? items : items[0];
 }
 
 async function runFor(run: Run, loop: ForLoop, state: ShellState, streams: Streams): Promise<number> {

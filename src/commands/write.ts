@@ -232,7 +232,7 @@ async function writeOutput(call: Invocation): Promise<number> {
     if (objects) for (const object of objects) call.stdout.writeObject(object);
     else call.stdout.write(call.stdin.read());
   }
-  for (const arg of call.args) call.stdout.write(`${arg}\n`);
+  for (const arg of call.args) call.stdout.writeString(arg);
   return 0;
 }
 
@@ -294,13 +294,17 @@ function encoding(call: Invocation): ((text: string) => Uint8Array) | undefined 
   return found;
 }
 
+/** `-NoNewline`. 줄 사이의 줄바꿈도 빠지지만 문자열 하나(`-Raw`) 안의 줄바꿈은 남는다. */
+const readJoined = (call: Invocation): Uint8Array =>
+  call.stdin.readString() ?? encoder.encode(decoder.decode(call.stdin.read()).replace(/\r?\n/g, ""));
+
 /** 파이프로 받은 것을 값 목록으로 바꾼다. 글자는 통째로 둔다. */
 function pipedValues(call: Invocation): { values?: string[]; raw?: Uint8Array } {
   const objects = call.stdin.readObjects();
   if (objects) {
     return { values: objects.map((o) => o.text ?? String(getProperty(o, "FullName") ?? Object.values(o.properties).join(" "))) };
   }
-  const raw = call.stdin.read();
+  const raw = call.has("nonewline") ? readJoined(call) : call.stdin.read();
   return raw.length > 0 ? { raw } : {};
 }
 
@@ -348,8 +352,7 @@ async function outFile(call: Invocation): Promise<number> {
   const path = call.resolve(target);
   const append = call.has("append");
   if (call.has("noclobber") && !append && (await tryStat(call, path))) throw new VfsError("EEXIST", formatPath(path));
-  let data = call.stdin.read();
-  if (call.has("nonewline")) data = encoder.encode(decoder.decode(data).replace(/\r?\n/g, ""));
+  let data = call.has("nonewline") ? readJoined(call) : call.stdin.read();
   const encode = encoding(call);
   if (encode) data = encode(decoder.decode(data));
   if (call.has("whatif")) call.stdout.write(`What if: Performing the operation "Output to File" on target "${show(call, path)}".\n`);

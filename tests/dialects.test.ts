@@ -261,6 +261,7 @@ test("shell auto 판정", async () => {
     ["Get-ChildItem", "powershell"],
     ["remove-item -Recurse x", "powershell"],
     ["  Get-Content a.txt | sort", "powershell"],
+    ["(Get-Content a.txt) -replace 'a','b'", "powershell"],
     ["dir /s", "cmd"],
     ["dir/s", "cmd"],
     ["del /f /q a", "cmd"],

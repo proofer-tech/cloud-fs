@@ -1,9 +1,12 @@
-// PowerShell 방언 파서. 백틱이 이스케이프다. 식, 하위 식, 배열과 해시 표는 받지 않는다.
+// PowerShell 방언 파서. 백틱이 이스케이프다. 하위 식, 배열과 해시 표는 받지 않는다.
+// 식은 명령 자리의 `( 명령 ) -연산자 값` 만 받는다(`(Get-Content f) -replace 'a','b' | Set-Content f`).
 // `{ }` 스크립트 블록은 풀지 않고 글자 그대로 한 인자로 넘긴다(`Where-Object { $_.Length -gt 0 }`).
 // 해시 표는 `Select-Object`, `Sort-Object` 의 계산 속성만 같은 식으로 넘긴다.
 
 import { ShellSyntaxError, type Script, type Word } from "./ast.js";
 import { literalOf, parseTokens, unsupported, type HeadRule, type Operator, type Token } from "./grammar.js";
+import { isOperator, parseOperators } from "./psexpr.js";
+import { UsageError } from "./registry.js";
 
 const ESCAPES: Record<string, string> = { n: "\n", t: "\t", r: "\r", "0": "\0" };
 const VARIABLE = /^\$(?:\{((?:env:)?\w+)\}|((?:env:)?\w+|\?))/i;
@@ -95,24 +98,44 @@ function tokenize(source: string): Token[] {
     const head = tokens[at];
     return head?.type === "word" && /^(select|sort)(-object)?$/i.test(literalOf(head.word) ?? "");
   };
-  const scriptBlock = () => {
+  /** i 의 여는 괄호와 짝이 되는 닫는 괄호의 다음 자리. */
+  const closing = (open: string, close: string): number | undefined => {
     let depth = 0;
     let quote: string | undefined;
-    const start = i;
-    for (; i < source.length; i++) {
-      const c = source[i]!;
-      if (c === "`" && quote !== "'") i++;
+    for (let at = i; at < source.length; at++) {
+      const c = source[at]!;
+      if (c === "`" && quote !== "'") at++;
       else if (quote) {
         if (c === quote) quote = undefined;
       } else if (c === "'" || c === '"') quote = c;
-      else if (c === "{") depth++;
-      else if (c === "}" && --depth === 0) {
-        i++;
-        text(source.slice(start, i), true);
-        return;
-      }
+      else if (c === open) depth++;
+      else if (c === close && --depth === 0) return at + 1;
     }
-    throw new ShellSyntaxError("Missing closing '}' in statement block.");
+    return undefined;
+  };
+  const scriptBlock = () => {
+    const end = closing("{", "}");
+    if (end === undefined) throw new ShellSyntaxError("Missing closing '}' in statement block.");
+    text(source.slice(i, end), true);
+    i = end;
+  };
+  /** `( 명령 ) -연산자 값`. 연산자가 없는 괄호와 명령이 아닌 값의 괄호는 받지 않는다. */
+  const expression = () => {
+    const end = closing("(", ")");
+    if (end === undefined) throw new ShellSyntaxError("Missing closing ')' in expression.");
+    const inner = source.slice(i + 1, end - 1);
+    const operator = /^(?:[ \t\r]|`\r?\n)*-([a-z]+)\b/i.exec(source.slice(end));
+    if (!/^\s*[a-z(]/i.test(inner) || !operator || !isOperator(operator[1]!)) throw unsupported("( )");
+    const commands = parsePowerShell(inner);
+    if (commands.length !== 1) throw new ShellSyntaxError("Missing closing ')' in expression.");
+    try {
+      const { evaluate, end: next } = parseOperators(source, end);
+      tokens.push({ type: "expression", expression: { source: commands, evaluate } });
+      i = next;
+    } catch (error) {
+      if (error instanceof UsageError) throw new ShellSyntaxError(error.message);
+      throw error;
+    }
   };
 
   while (i < source.length) {
@@ -145,6 +168,8 @@ function tokenize(source: string): Token[] {
         flush();
       }
       i += all.length;
+    } else if (c === "(" && !word && tokens.at(-1)?.type !== "word") {
+      expression();
     } else if (c === "(" || c === ")") {
       throw unsupported("( )");
     } else if (c === "@" && source[i + 1] === "{" && !word && takesTable()) {

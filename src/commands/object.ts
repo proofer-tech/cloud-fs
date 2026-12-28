@@ -1,7 +1,7 @@
 // PowerShell 의 객체 필터: Where-Object, Select-Object, Sort-Object.
 // 글자를 받으면 줄 하나가 객체 하나다.
 
-import { formatValue, propertyName, type PsObject } from "../shell/objects.js";
+import { propertyName, type PsObject } from "../shell/objects.js";
 import {
   applyOperator,
   compareValues,
@@ -12,6 +12,7 @@ import {
   property,
   toText,
   truthy,
+  writeValue,
   type PsExpression,
   type PsScope,
 } from "../shell/psexpr.js";
@@ -25,14 +26,6 @@ const readItems = (call: Invocation): Item[] => call.stdin.readObjects() ?? text
 function writeItem(call: Invocation, item: Item): void {
   if (typeof item === "string") call.stdout.write(`${item}\n`);
   else call.stdout.writeObject(item);
-}
-
-/** 값 하나를 흐르게 한다. 글자는 줄로, 숫자와 시각은 타입을 지닌 객체로 나간다. */
-function writeValue(call: Invocation, value: unknown): void {
-  if (Array.isArray(value)) for (const v of value) writeValue(call, v);
-  else if (typeof value === "string") call.stdout.write(`${value}\n`);
-  else if (typeof value === "object" && value !== null && "properties" in value) call.stdout.writeObject(value as PsObject);
-  else if (value !== undefined && value !== null) call.stdout.writeObject({ properties: {}, text: formatValue(value), value });
 }
 
 const scope = (call: Invocation, item: unknown): PsScope => ({
@@ -204,7 +197,7 @@ async function selectObject(call: Invocation): Promise<number> {
       seen.add(key);
     }
     if (expand === undefined) writeItem(call, item);
-    else writeValue(call, property(item, expand));
+    else writeValue(call.stdout, property(item, expand));
   }
   return status;
 }

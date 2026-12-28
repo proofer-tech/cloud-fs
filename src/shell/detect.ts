@@ -4,7 +4,7 @@
 import type { Dialect } from "../vfs/errors.js";
 
 const CMDLET =
-  /^\s*(Add|Clear|Compare|Compress|ConvertFrom|ConvertTo|Copy|Expand|Export|ForEach|Format|Get|Group|Import|Invoke|Join|Measure|Move|New|Out|Pop|Push|Read|Remove|Rename|Resolve|Select|Set|Sort|Split|Start|Stop|Tee|Test|Where|Write)-[A-Za-z]+(?=$|[\s;|>])/i;
+  /^[\s(]*(Add|Clear|Compare|Compress|ConvertFrom|ConvertTo|Copy|Expand|Export|ForEach|Format|Get|Group|Import|Invoke|Join|Measure|Move|New|Out|Pop|Push|Read|Remove|Rename|Resolve|Select|Set|Sort|Split|Start|Stop|Tee|Test|Where|Write)-[A-Za-z]+(?=$|[\s;|>)])/i;
 
 const FOR_LOOP = /^\s*for\s+(?:\/[dlrf]\s+(?:(?:"[^"]*"|[^\s%"]+)\s+)?)*%%?[A-Za-z]\s+in\s*\(/i;
 

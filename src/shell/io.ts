@@ -6,15 +6,39 @@ const encoder = new TextEncoder();
 
 export class Output {
   private items: (Uint8Array | PsObject)[] = [];
+  private single?: Uint8Array;
 
   write(data: string | Uint8Array): void {
     const bytes = typeof data === "string" ? encoder.encode(data) : data.slice();
-    if (bytes.length > 0) this.items.push(bytes);
+    if (bytes.length === 0) return;
+    this.items.push(bytes);
+    this.single = undefined;
+  }
+
+  /**
+   * PowerShell 의 문자열 하나. 안에 줄바꿈이 있어도 여러 줄로 나누지 않는 값이다. shown 은 화면과 파일에
+   * 보일 글자이고, 생략하면 줄바꿈을 붙인다.
+   */
+  writeString(value: string | Uint8Array, shown?: Uint8Array): void {
+    const first = this.items.length === 0;
+    const bytes = typeof value === "string" ? encoder.encode(value) : value;
+    this.write(shown ?? concat([bytes, encoder.encode("\n")]));
+    if (first) this.single = bytes;
+  }
+
+  /** 문자열 하나만 썼을 때의 그 값. */
+  string(): Uint8Array | undefined {
+    return this.single;
+  }
+
+  get empty(): boolean {
+    return this.items.length === 0;
   }
 
   /** PowerShell 명령의 출력. 다음 명령은 객체로 받고, 파일과 화면에는 표로 보인다. */
   writeObject(object: PsObject): void {
     this.items.push(object);
+    this.single = undefined;
   }
 
   bytes(): Uint8Array {
@@ -57,6 +81,13 @@ export class Input {
     const source = this.source;
     this.source = new Uint8Array();
     return source instanceof Output ? source.bytes() : source;
+  }
+
+  /** 앞 명령이 문자열 하나만 넘겼으면 그 값. 아니면 undefined 이고 입력은 남는다. */
+  readString(): Uint8Array | undefined {
+    const value = this.source instanceof Output ? this.source.string() : undefined;
+    if (value) this.source = new Uint8Array();
+    return value;
   }
 
   /** 앞 명령이 객체를 넘겼으면 그 목록(걸러져 0개일 수 있다). 아니면 undefined 이고 입력은 남는다. */
