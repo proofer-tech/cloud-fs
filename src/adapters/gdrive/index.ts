@@ -92,6 +92,12 @@ const join = (parts: string[]) => "/" + parts.join("/");
 const isNative = (meta: FileMeta) =>
   meta.mimeType.startsWith(NATIVE_PREFIX) && meta.mimeType !== FOLDER && meta.mimeType !== SHORTCUT;
 
+/**
+ * 판 값. Drive 의 version 은 업로드 1~2초 뒤 내용이 그대로여도 다시 올라가 거짓 충돌을 만든다.
+ * 내용 해시는 내용이 바뀔 때만 바뀐다. 해시가 없는 것(폴더, 네이티브 문서)은 수정 시각을 쓴다.
+ */
+const versionOf = (meta: FileMeta) => meta.md5Checksum || meta.modifiedTime || meta.version || "";
+
 /** 부모를 거슬러 올라갈 때 한꺼번에 보내는 요청 수. */
 const PARENT_BATCH = 20;
 
@@ -117,7 +123,7 @@ export class GoogleDriveAdapter implements RequiredOps, Pick<OptionalOps, Implem
       if (stat.kind === "symlink") {
         // read, write 는 대상을 다루므로 ifVersion 에 넣을 판도 대상의 것이다. 대상이 없으면 링크의 판을 둔다.
         try {
-          stat.version = (await this.follow(meta, path)).version ?? "";
+          stat.version = versionOf(await this.follow(meta, path));
         } catch (error) {
           if (!isVfsError(error, "ENOENT")) throw error;
         }
@@ -160,7 +166,7 @@ export class GoogleDriveAdapter implements RequiredOps, Pick<OptionalOps, Implem
       if (target.mimeType === FOLDER) throw new VfsError("EISDIR", path);
       const current = await this.fresh(target.id, path);
       this.assertWritable(current, path);
-      if (ifVersion === undefined || ifVersion === current.version) {
+      if (ifVersion === undefined || ifVersion === versionOf(current)) {
         const written = await this.drive.overwrite(current.id, current.mimeType, bytes);
         this.forget(place.parent.id, current.parents?.[0]);
         return { stat: this.toStat(written) };
@@ -594,7 +600,7 @@ export class GoogleDriveAdapter implements RequiredOps, Pick<OptionalOps, Implem
       size: kind === "file" ? Number(meta.size ?? 0) : 0,
       mtime: meta.modifiedTime ?? new Date(0).toISOString(),
       ctime: meta.createdTime ?? new Date(0).toISOString(),
-      version: meta.version ?? "",
+      version: versionOf(meta),
       ...(meta.md5Checksum ? { hash: { algorithm: "md5", value: meta.md5Checksum } } : {}),
       readOnly: kind === "native" || meta.capabilities?.canEdit === false,
       id: meta.id,

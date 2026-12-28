@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 
@@ -89,7 +90,7 @@ class FakeDrive {
       createdTime: '2026-01-01T00:00:00.000Z',
       modifiedTime: f.modifiedTime ?? '2026-01-02T00:00:00.000Z',
       capabilities: { canEdit: f.canEdit },
-      ...(native ? {} : { size: String(f.data.length), md5Checksum: `md5-${f.version}` }),
+      ...(native ? {} : { size: String(f.data.length), md5Checksum: createHash('md5').update(f.data).digest('hex') }),
       ...(f.target ? { shortcutDetails: { targetId: f.target } } : {}),
     };
   }
@@ -290,7 +291,33 @@ test('if_version 이 다르면 원본을 두고 복사본에 쓴다', async () =
   assert.equal(text(await fs.read('/보고서 (1).md')), '새 판');
   const second = await fs.write('/보고서.md', bytes('또'), 'old');
   assert.equal(second.conflict?.copyPath, '/보고서 (2).md');
-  assert.equal((await fs.write('/보고서.md', bytes('ok'), '1')).conflict, undefined);
+  assert.equal((await fs.write('/보고서.md', bytes('ok'), (await fs.stat('/보고서.md')).version)).conflict, undefined);
+});
+
+test('판 값은 내용 해시라서 version 만 올라가면 충돌이 아니고 내용이 바뀌면 복사본이 생긴다', async () => {
+  const { drive, fs } = setup();
+  const file = drive.add('a.md', 'text/markdown', 'root', { text: '1' });
+  drive.add('link.md', SHORTCUT, 'root', { target: file.id });
+  const { stat } = await fs.write('/a.md', bytes('2'));
+  assert.equal(stat.version, createHash('md5').update('2').digest('hex'));
+
+  // 드라이브는 업로드 뒤 내용이 그대로여도 version 을 다시 올린다.
+  file.version++;
+  assert.equal((await fs.stat('/a.md')).version, stat.version);
+  assert.equal((await fs.stat('/link.md')).version, stat.version);
+  const again = await fs.write('/a.md', bytes('3'), stat.version);
+  assert.equal(again.conflict, undefined);
+  assert.deepEqual(drive.live('root'), ['a.md', 'link.md']);
+
+  file.data = Buffer.from('다른 사람');
+  file.version++;
+  const late = await fs.write('/a.md', bytes('4'), again.stat.version);
+  assert.deepEqual(late.conflict, { path: '/a.md', copyPath: '/a (1).md' });
+  assert.equal(file.data.toString(), '다른 사람');
+
+  // 해시가 없는 폴더와 네이티브 문서는 수정 시각이다.
+  drive.add('doc', DOC, 'root', { modifiedTime: '2026-02-03T00:00:00.000Z' });
+  assert.equal((await fs.stat('/doc')).version, '2026-02-03T00:00:00.000Z');
 });
 
 test('rename 은 이동과 덮어쓰기를 하고 밀려난 대상은 휴지통으로 간다', async () => {
