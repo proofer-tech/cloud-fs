@@ -2,6 +2,7 @@
 
 import { statObject } from "../shell/objects.js";
 import { UsageError, type CommandRegistry, type Invocation } from "../shell/registry.js";
+import { isVfsError } from "../vfs/errors.js";
 import { quoteForCmd } from "../vfs/names.js";
 import type { Stat } from "../vfs/ops.js";
 import { formatPath, type CfsPath } from "../vfs/path.js";
@@ -294,7 +295,11 @@ async function cmdDir(call: Invocation): Promise<number> {
         if (!matched && pattern === undefined && switches.attributes === undefined && !recursive) block(root, []);
       }
     } catch (error) {
-      call.report(error, arg);
+      // 상위 폴더는 있고 이름만 없으면 cmd 는 `File Not Found` 라고 한다.
+      const path = call.resolve(arg);
+      const parent = { ...path, segments: path.segments.slice(0, -1) };
+      if (isVfsError(error, "ENOENT") && (await call.fs.stat(parent).catch(() => undefined))) call.stderr.write("File Not Found\n");
+      else call.report(error, arg);
       status = 1;
     }
   }

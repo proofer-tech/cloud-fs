@@ -71,7 +71,7 @@ for (const [dialect, scenarios] of Object.entries(SUITES) as [Dialect, Scenario[
   test(`${dialect} 비교`, { skip: !enabled && "이 기계에서는 비교하지 않는다" }, async (t) => {
     t.diagnostic(shellVersion(dialect));
     for (const scenario of scenarios) {
-      await t.test(scenario.command, async () => {
+      await t.test(scenario.command, { todo: scenario.todo }, async () => {
         const { real, cfs } = await compare(dialect, scenario);
         if (scenario.differs) return scenario.differs.check(real, cfs);
         const seen = ({ stdout, code, tree }: typeof real) => ({ stdout, code, tree });

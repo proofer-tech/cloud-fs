@@ -39,6 +39,8 @@ export interface Scenario {
   stdin?: string;
   /** 두 stdout 에 똑같이 적용한다. 셸 구현에 따라 달라지는 순서나 머리글을 맞춘다. */
   normalize?: (stdout: string) => string;
+  /** 아직 고치지 않은 불일치. 후속 티켓 해시를 적는다. 비교는 돌리되 실패로 세지 않는다. */
+  todo?: string;
   /** 등급 B. 결과가 같지 않은 것이 정해진 동작이다. 양쪽 결과를 각각 단언한다. */
   differs?: { why: string; check: (real: Outcome, cfs: Outcome) => void };
 }

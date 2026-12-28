@@ -310,12 +310,15 @@ async function forfiles(call: Invocation): Promise<number> {
       fdate: time.slice(0, 10),
       ftime: time.slice(11, 19),
     };
-    // 값의 따옴표는 단어를 나눈 뒤라 벗겨서 넣는다.
+    // cmd 의 echo 는 따옴표를 글자 그대로 낸다. 다른 명령은 따옴표가 벗겨진 인자를 받는다.
+    const echo = template[0]?.toLowerCase() === "echo";
     const argv = template.map((word) =>
       word.replace(/@(file|fname|ext|path|relpath|isdir|fsize|fdate|ftime)/gi, (_, key: string) =>
-        values[key.toLowerCase()]!.replaceAll('"', ""),
+        echo ? values[key.toLowerCase()]! : values[key.toLowerCase()]!.replaceAll('"', ""),
       ),
     );
+    // forfiles 는 파일마다 명령의 출력 앞에 빈 줄을 낸다.
+    if (call.dialect === "cmd") call.stdout.write("\n");
     if ((await call.run(argv)) !== 0) status = 1;
   }
   if (json) writeJson(call, found);

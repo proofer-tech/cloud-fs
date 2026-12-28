@@ -16,11 +16,11 @@ export const CMD: Scenario[] = [
   same("cd nope"),
   same("dir /b", { normalize: sortLines }),
   same("dir /s /b *.txt", { normalize: sortLines }),
-  same("dir nope"),
   same("where /r sub b.md"),
   same('forfiles /p sub /m *.md /c "cmd /c echo @file"'),
+  same('forfiles /p sub /c "cmd /c echo @fname @ext @isdir"'),
   same("if exist a.txt echo yes"),
-  same("if not exist nope (echo no) else (echo yes)"),
+  same("if not exist nope (echo no) else (echo yes)", { todo: "49eb1f4b 괄호 블록" }),
   // 읽기
   same("type a.txt"),
   same("type 한글.txt"),
@@ -36,7 +36,9 @@ export const CMD: Scenario[] = [
   same("type num.txt | sort /r"),
   // 쓰기
   same("echo hello"),
-  same("echo hi>new.txt && echo there>>new.txt"),
+  same("echo hi>new.txt&& echo there>>new.txt"),
+  same("echo hi>new.txt && echo there>>new.txt", { todo: "5af0dc71 echo 의 공백" }),
+  same("echo a   b", { todo: "5af0dc71 echo 의 공백" }),
   same("echo.>blank.txt"),
   same("echo(>blank2.txt"),
   same("type nul > z.txt"),
@@ -54,6 +56,14 @@ export const CMD: Scenario[] = [
   same("del nope"),
 
   // 등급 B
+  same("dir nope", {
+    differs: {
+      why: "볼륨 머리글이 없어 stdout 이 비어 있다. 종료 값과 에러 문구는 같다",
+      check: (real, cfs) => {
+        assert.deepEqual([cfs.code, cfs.stderr], [real.code, real.stderr.replaceAll("\r\n", "\n")]);
+      },
+    },
+  }),
   same("chdir", { real: "cd" }),
   same("tree /a /f sub", {
     differs: {

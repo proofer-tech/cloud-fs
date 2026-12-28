@@ -100,7 +100,7 @@ test("찾기: find 와 -exec 는 해석기로 돈다", async () => {
 
   assert.equal(await out("locate a.md; whereis 보고서"), "G:/docs/a.md\n보고서: G:/한글 폴더/보고서.md\n");
   assert.equal(await out("where /r docs *.md", "cmd"), "G:\\docs\\a.md\n");
-  assert.equal(await out('forfiles /p docs /s /m *.md /c "cmd /c echo @file @fsize"', "cmd"), "a.md 17\n");
+  assert.equal(await out('forfiles /p docs /s /m *.md /c "cmd /c echo @file @fsize"', "cmd"), "\n\"a.md\" 17\n");
 });
 
 test("바로가기, 가상 루트", async () => {

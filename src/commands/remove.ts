@@ -157,8 +157,8 @@ async function del(call: Invocation): Promise<number> {
       }
       if (found === 0 && status === 0) {
         const path = call.resolve(arg);
+        // cmd 는 지울 파일이 없어도 종료 값이 0 이다.
         call.stderr.write(`Could Not Find ${show(call, path)}\n`);
-        status = 1;
       }
     } catch (error) {
       call.report(error, arg);
@@ -187,6 +187,8 @@ async function rd(call: Invocation): Promise<number> {
       else await call.fs.rmdir(path);
     } catch (error) {
       report(error, name);
+      // cmd 의 rmdir 은 비어 있지 않은 폴더에 ERROR_DIR_NOT_EMPTY(145)를 돌려준다.
+      if (isVfsError(error, "ENOTEMPTY")) status = 145;
     }
   }
   return status;

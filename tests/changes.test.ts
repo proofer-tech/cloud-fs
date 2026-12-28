@@ -233,7 +233,7 @@ test("삭제는 모두 휴지통으로 간다", async () => {
   await out("del /s /q t\\*.tmp", "cmd");
   assert.deepEqual(await names("/docs/t"), ["deep", "y.log"]);
   assert.deepEqual(await names("/docs/t/deep"), []);
-  assert.equal((await sh("del nothing", "cmd")).exitCode, 1);
+  assert.equal((await sh("del nothing", "cmd")).exitCode, 0);
   assert.equal((await sh("rd /s /q G:\\", "cmd")).exitCode, 1);
   await out("del /q t", "cmd");
   assert.deepEqual(await names("/docs/t"), ["deep"]);
