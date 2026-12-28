@@ -244,7 +244,7 @@ async function test(call: Invocation): Promise<number> {
   }
 }
 
-/** `if [/i] [not] exist 경로 | errorlevel N | a==b  명령`. 괄호 묶음과 else 는 받지 않는다. */
+/** `if [/i] [not] exist 경로 | errorlevel N | a==b  명령`. 괄호 블록과 else 는 구문 트리가 `branches` 로 준다. */
 async function ifCommand(call: Invocation): Promise<number> {
   const words = [...call.args];
   const take = (word: string) => words[0]?.toLowerCase() === word && (words.shift(), true);
@@ -276,6 +276,12 @@ async function ifCommand(call: Invocation): Promise<number> {
     }
     const fold = (s: string) => (insensitive ? s.toLowerCase() : s);
     value = fold(left ?? "") === fold(right);
+  }
+  const { branches } = call;
+  if (branches) {
+    if (words.length > 0) throw syntax();
+    if (value !== negated) return branches.then();
+    return branches.else ? branches.else() : call.state.status;
   }
   if (words.length === 0) throw syntax();
   return value !== negated ? call.run(words) : call.state.status;

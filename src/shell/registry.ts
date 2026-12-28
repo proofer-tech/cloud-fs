@@ -67,6 +67,8 @@ export interface Invocation extends Streams {
   home?: CfsPath;
   /** 마운트와 팀 관리. 로그인한 사용자가 없는 실행에는 없다. */
   control?: Control;
+  /** 구문 트리가 `if` 의 본문을 따로 가진 경우. 조건에 맞는 쪽을 골라 부른다. */
+  branches?: { then(): Promise<number>; else?(): Promise<number> };
   /** 바꾸면 뒤 명령에 이어진다(`cd`). 파이프 안에서는 그 명령에만 남는다. */
   state: ShellState;
   /** 확장이 끝난 인자를 경로로 읽는다. */

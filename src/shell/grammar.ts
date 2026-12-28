@@ -2,7 +2,7 @@
 
 import { ShellSyntaxError, type AndOr, type Pipeline, type Redirect, type Script, type SimpleCommand, type Word } from "./ast.js";
 
-export type Operator = "|" | "||" | "&&" | ";" | "&" | "\n" | "<" | ">" | ">>" | ">&";
+export type Operator = "|" | "||" | "&&" | ";" | "&" | "\n" | "<" | ">" | ">>" | ">&" | "(" | ")";
 
 export type Token =
   /** joined 는 앞 단어와 `,` 로 이어졌다는 뜻이다(PowerShell 배열 인자). */
@@ -69,7 +69,14 @@ export function parseTokens(tokens: Token[], head?: HeadRule): Script {
     const result: SimpleCommand = { assignments: [], words: [], redirects: [] };
     for (;;) {
       const token = tokens[at];
-      if (token?.type === "word") {
+      // 닫은 블록이나 `if` 뒤에는 리다이렉트만 올 수 있다.
+      if (token?.type === "word" && (result.block || result.branch)) throw near();
+      if (token?.type === "op" && token.op === "(" && result.words.length === 0 && !result.loop && !result.block) {
+        at++;
+        result.block = list();
+        if (peekOp() !== ")" || result.block.length === 0) throw near();
+        at++;
+      } else if (token?.type === "word") {
         const next = head?.(tokens, at, result) ?? at;
         if (next !== at) {
           at = next;
@@ -85,7 +92,7 @@ export function parseTokens(tokens: Token[], head?: HeadRule): Script {
         break;
       }
     }
-    if (!result.loop && result.assignments.length + result.words.length + result.redirects.length === 0) throw near();
+    if (!result.loop && !result.block && result.assignments.length + result.words.length + result.redirects.length === 0) throw near();
     return result;
   };
 
@@ -109,15 +116,22 @@ export function parseTokens(tokens: Token[], head?: HeadRule): Script {
     return result;
   };
 
-  const script: Script = [];
-  skipNewlines();
-  while (at < tokens.length) {
-    script.push(andOr());
-    if (at >= tokens.length) break;
-    // `&` 토큰은 cmd 만 만든다.
-    if (peekOp() !== ";" && peekOp() !== "&" && peekOp() !== "\n") throw near();
-    at++;
+  /** 끝이나 `)` 앞까지. */
+  const list = (): Script => {
+    const script: Script = [];
     skipNewlines();
-  }
+    while (at < tokens.length && peekOp() !== ")") {
+      script.push(andOr());
+      if (at >= tokens.length || peekOp() === ")") break;
+      // `&` 토큰은 cmd 만 만든다.
+      if (peekOp() !== ";" && peekOp() !== "&" && peekOp() !== "\n") throw near();
+      at++;
+      skipNewlines();
+    }
+    return script;
+  };
+
+  const script = list();
+  if (at < tokens.length) throw near();
   return script;
 }

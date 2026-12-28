@@ -169,7 +169,7 @@ test("cmd: 에러 문구와 종료 값", async () => {
   ]);
   assert.deepEqual(await failed("type nofile"), [1, "The system cannot find the file specified.\n"]);
   assert.deepEqual(await failed("dir /z"), [1, 'Invalid switch - "/z".\n']);
-  const syntax = await failed("echo a & (echo b)");
+  const syntax = await failed("echo a & (echo b");
   assert.equal(syntax[0], 1);
   assert.match(String(syntax[1]), /^The syntax of the command is incorrect\.\n/);
 });

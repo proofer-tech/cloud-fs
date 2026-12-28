@@ -9,11 +9,48 @@ const DECLARATION = /\bfor\s+(?:\/[dlrf]\s+(?:(?:"[^"]*"|[^\s%"]+)\s+)?)*%%?([A-
 /** `for` 변수 참조의 이름. `%~nxI` 는 `for:nx~I`, `%I` 는 `for:I` 다. */
 export const LOOP_REFERENCE = /^for:(?:([a-z]*)(~))?([A-Za-z])$/;
 
+const lowerOf = (word: Word | undefined) => (word ? literalOf(word)?.toLowerCase() : undefined);
+
+/** 따옴표 안과 변수를 `x` 로 가린 글자. 따옴표 밖의 `==` 를 찾는 데 쓴다. */
+const shapeOf = (word: Word | undefined) =>
+  word?.map((part) => (part.kind === "text" && !part.quoted ? part.value : "x")).join("") ?? "";
+
+/** `if` 뒤의 `[/i] [not] 조건` 이 차지하는 단어 수. 조건이 덜 적혔으면 undefined 다. */
+function conditionLength(words: Word[]): number | undefined {
+  let at = 0;
+  if (lowerOf(words[at]) === "/i") at++;
+  if (lowerOf(words[at]) === "not") at++;
+  const head = lowerOf(words[at]);
+  let end: number;
+  if (head === "exist" || head === "errorlevel") end = at + 2;
+  else if (shapeOf(words[at]).includes("==")) end = at + (shapeOf(words[at]).endsWith("==") ? 2 : 1);
+  else if (shapeOf(words[at + 1]).startsWith("==")) end = at + (shapeOf(words[at + 1]) === "==" ? 3 : 2);
+  else return undefined;
+  return end <= words.length ? end : undefined;
+}
+
+/** 이 단어들 바로 뒤가 명령 자리인지. `else`, `if 조건`, `for ... do` 뒤도 명령 자리다. */
+function expectsCommand(words: Word[]): boolean {
+  if (words.length === 0) return true;
+  const head = lowerOf(words[0]);
+  if (head === "else") return expectsCommand(words.slice(1));
+  if (head === "if") {
+    const length = conditionLength(words.slice(1));
+    return length !== undefined && expectsCommand(words.slice(1 + length));
+  }
+  const body = head === "for" ? words.findIndex((word) => lowerOf(word) === "do") : -1;
+  return body >= 0 && expectsCommand(words.slice(body + 1));
+}
+
 function tokenize(source: string): Token[] {
   const tokens: Token[] = [];
   let word: Word | undefined;
   let quoted = false;
   let i = 0;
+  /** 열린 블록 수. 블록 안에서만 `)` 가 닫는 괄호다. */
+  let depth = 0;
+  /** `for ... in (` 목록 안. 그 `)` 는 블록을 닫지 않는다. */
+  let inSet = false;
   // `for` 가 선언한 글자만 변수 참조로 읽는다. 배치의 `%%I` 와 명령줄의 `%I` 를 모두 받는다.
   const letters = [...source.matchAll(DECLARATION)].map((m) => m[1]).join("");
   const reference = letters ? new RegExp(`^%%?(?:~([fdpnxsatzFDPNXSATZ]*))?([${letters}])`) : undefined;
@@ -39,23 +76,28 @@ function tokenize(source: string): Token[] {
     tokens.push({ type: "op", op, ...(fd === undefined ? {} : { fd }) });
     i += length;
   };
+  /** 지금 명령의 단어들. */
+  const current = (): Word[] => {
+    const words: Word[] = [];
+    for (let at = tokens.length - 1; at >= 0; at--) {
+      const token = tokens[at]!;
+      if (token.type === "word") words.unshift(token.word);
+      else if (!/^[<>]/.test(token.op)) break;
+    }
+    return words;
+  };
   /** 명령 이름이 올 자리인지. 다른 자리의 괄호는 파일 이름이다(`보고서 (1).md`). */
   const atCommand = () => {
     const last = tokens.at(-1);
-    return !word && (last === undefined || (last.type === "op" && !/^[<>]/.test(last.op)));
+    if (word || (last?.type === "op" && /^[<>]/.test(last.op))) return false;
+    return expectsCommand(current());
   };
 
   /** `echo` 는 따옴표를 글자 그대로 낸다(`echo {"a":1} > f`). */
   const inEcho = () => {
-    const words: string[] = [];
-    for (let at = tokens.length - 1; at >= 0; at--) {
-      const token = tokens[at]!;
-      if (token.type === "op") {
-        if (!/^[<>]/.test(token.op)) break;
-      } else words.unshift((token.word[0]?.kind === "text" ? token.word[0].value : "").toLowerCase());
-    }
+    const words = current().map((w) => (w[0]?.kind === "text" ? w[0].value : "").toLowerCase());
     const echo = (w: string | undefined) => w === "echo" || w === "echo." || w === "echo(";
-    return echo(words[0]) || ((words[0] === "if" || words[0] === "for") && words.some(echo));
+    return echo(words[0]) || (["if", "for", "else"].includes(words[0] ?? "") && words.some(echo));
   };
 
   while (i < source.length) {
@@ -76,7 +118,10 @@ function tokenize(source: string): Token[] {
       i += variable[0].length;
     } else if (c === "\n") {
       quoted = false;
-      operator("\n", 1);
+      if (inSet) {
+        flush();
+        i++;
+      } else operator("\n", 1);
     } else if (c === '"') {
       const keep = inEcho();
       quoted = !quoted;
@@ -97,8 +142,18 @@ function tokenize(source: string): Token[] {
     } else if (c === "&" || c === "|" || c === "<" || c === ">") {
       operator(c, 1);
     } else if (c === "(" && atCommand()) {
-      throw unsupported("( )");
+      depth++;
+      operator("(", 1);
+    } else if (c === ")" && depth > 0 && !inSet) {
+      depth--;
+      operator(")", 1);
+    } else if (c === "@" && atCommand()) {
+      i++;
     } else {
+      if (c === "(" && !word) {
+        const words = current();
+        if (lowerOf(words.at(-1)) === "in" && words.some((w) => lowerOf(w) === "for")) inSet = true;
+      } else if (c === ")") inSet = false;
       // `[ ]` 는 cmd 의 와일드카드가 아니다.
       text(c, c === "[" || c === "]");
       i++;
@@ -142,10 +197,61 @@ function trimmed(word: Word, side: "head" | "tail"): Word {
   return out;
 }
 
+const isOp = (token: Token | undefined, ...ops: Operator[]) => token?.type === "op" && ops.includes(token.op);
+
 /**
- * `for [/d] [/l] [/r [폴더]] %I in (목록) do 명령`. cmd 처럼 `do` 뒤의 그 줄 전부가 본문이고,
- * `do (` 로 열면 닫는 괄호까지다.
+ * `at` 에서 시작하는 `if`, `for` 본문이 끝나는 위치. 괄호로 열면 닫는 괄호와 뒤의 리다이렉트까지,
+ * 아니면 그 줄 전부다.
  */
+function bodyEnd(tokens: Token[], at: number): number {
+  const grouped = isOp(tokens[at], "(");
+  let depth = 0;
+  let i = at;
+  for (; i < tokens.length; i++) {
+    if (isOp(tokens[i], "(")) depth++;
+    else if (isOp(tokens[i], ")")) {
+      if (depth === 0) break;
+      depth--;
+      if (grouped && depth === 0) {
+        i++;
+        while (isOp(tokens[i], "<", ">", ">>", ">&")) i += 2;
+        break;
+      }
+    } else if (depth === 0 && isOp(tokens[i], "\n")) break;
+  }
+  return i;
+}
+
+function parseBody(tokens: Token[], from: number, to: number): Script {
+  const parsed = parseTokens(tokens.slice(from, to), cmdRule);
+  if (parsed.length === 0) throw new ShellSyntaxError("expected a command");
+  return parsed;
+}
+
+/** `if 조건 명령`, `if 조건 (..) else (..)`. `else` 는 괄호로 닫은 본문 뒤에만 온다. */
+const ifRule: HeadRule = (tokens, at, command) => {
+  const head = tokens[at];
+  if (command.words.length > 0 || head?.type !== "word" || lowerOf(head.word) !== "if") return at;
+  const words: Word[] = [];
+  for (let i = at + 1; tokens[i]?.type === "word"; i++) words.push((tokens[i] as { word: Word }).word);
+  const length = conditionLength(words);
+  // 조건이 잘못됐으면 `if` 명령이 에러를 낸다.
+  if (length === undefined) return at;
+
+  const from = at + 1 + length;
+  let end = bodyEnd(tokens, from);
+  command.words.push(head.word, ...words.slice(0, length));
+  command.branch = { then: parseBody(tokens, from, end) };
+  const next = tokens[end];
+  if (isOp(tokens[from], "(") && next?.type === "word" && lowerOf(next.word) === "else") {
+    const elseEnd = bodyEnd(tokens, end + 1);
+    command.branch.else = parseBody(tokens, end + 1, elseEnd);
+    end = elseEnd;
+  }
+  return end;
+};
+
+/** `for [/d] [/l] [/r [폴더]] %I in (목록) do 명령`. */
 const forRule: HeadRule = (tokens, at, command) => {
   const lower = (token: Token | undefined) => (token?.type === "word" ? literalOf(token.word)?.toLowerCase() : undefined);
   if (command.words.length > 0 || command.redirects.length > 0 || lower(tokens[at]) !== "for") return at;
@@ -194,29 +300,14 @@ const forRule: HeadRule = (tokens, at, command) => {
   }
   if (lower(tokens[i++]) !== "do") throw fail();
 
-  const body: Token[] = [];
-  if (startsWith(wordAt(i), "(")) {
-    let word = trimmed(wordAt(i), "head");
-    for (;;) {
-      const next = tokens[i + 1];
-      const closes = endsWith(word, ")") && (next === undefined || next.type === "op");
-      if (closes) word = trimmed(word, "tail");
-      if (word.length > 0) body.push({ type: "word", word });
-      i++;
-      if (closes) break;
-      while (tokens[i]?.type === "op") body.push(tokens[i++]!);
-      word = wordAt(i);
-    }
-  } else {
-    while (i < tokens.length && !(tokens[i]!.type === "op" && (tokens[i] as { op: string }).op === "\n")) body.push(tokens[i++]!);
-  }
-  const head = body.find((token) => !(token.type === "op" && token.op === "\n"));
-  if (head?.type === "word" && startsWith(head.word, "@")) head.word = trimmed(head.word, "head");
-
-  const parsed = parseTokens(body, forRule);
-  if (parsed.length === 0) throw fail();
-  command.loop = { variable, kind, ...(recurse ? { recurse } : {}), set, body: parsed };
-  return i;
+  const end = bodyEnd(tokens, i);
+  command.loop = { variable, kind, ...(recurse ? { recurse } : {}), set, body: parseBody(tokens, i, end) };
+  return end;
 };
 
-export const parseCmd = (source: string): Script => parseTokens(tokenize(source), forRule);
+const cmdRule: HeadRule = (tokens, at, command) => {
+  const next = ifRule(tokens, at, command);
+  return next === at ? forRule(tokens, at, command) : next;
+};
+
+export const parseCmd = (source: string): Script => parseTokens(tokenize(source), cmdRule);

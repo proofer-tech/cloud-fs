@@ -135,18 +135,23 @@ async function substitute(script: Script, variable: string, value: Value, contex
     const echo = source.words[0] !== undefined && /^echo/i.test(literalOf(source.words[0]) ?? "");
     const redirects: SimpleCommand["redirects"] = [];
     for (const r of source.redirects) redirects.push(r.kind === "file" ? { ...r, target: await word(r.target, false) } : r);
-    const loop = source.loop;
+    const { loop, block, branch } = source;
+    const nested = (body: Script) => substitute(body, variable, value, context);
     return {
       ...source,
       words: await words(source.words, echo),
       redirects,
+      ...(block ? { block: await nested(block) } : {}),
+      ...(branch
+        ? { branch: { then: await nested(branch.then), ...(branch.else ? { else: await nested(branch.else) } : {}) } }
+        : {}),
       ...(loop
         ? {
             loop: {
               ...loop,
               set: await words(loop.set, false),
               ...(loop.recurse ? { recurse: await word(loop.recurse, false) } : {}),
-              body: await substitute(loop.body, variable, value, context),
+              body: await nested(loop.body),
             },
           }
         : {}),

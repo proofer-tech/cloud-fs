@@ -19,6 +19,10 @@ export interface SimpleCommand {
   redirects: Redirect[];
   /** cmd 의 `for`. 있으면 words 와 redirects 는 비어 있다. */
   loop?: ForLoop;
+  /** cmd 의 `( ... )`. 있으면 words 는 비어 있고 redirects 는 블록 전체에 건다. */
+  block?: Script;
+  /** cmd 의 `if`. words 는 `if` 와 조건까지다. */
+  branch?: { then: Script; else?: Script };
 }
 
 export interface ForLoop {

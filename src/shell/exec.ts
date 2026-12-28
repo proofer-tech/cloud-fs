@@ -283,6 +283,23 @@ async function runCommand(run: Run, command: SimpleCommand, state: ShellState, s
     return await close(run, sinks, streams.stderr, failed.exitCode);
   }
 
+  const inner: Streams = { stdin, stdout, stderr };
+  if (command.block) {
+    await runScript(run, command.block, state, inner);
+    enter(run, state);
+    return await close(run, sinks, streams.stderr, state.status);
+  }
+
+  const body = (script: Script) => async () => {
+    await runScript(run, script, state, inner);
+    enter(run, state);
+    return state.status;
+  };
+  const branches = command.branch && {
+    then: body(command.branch.then),
+    ...(command.branch.else ? { else: body(command.branch.else) } : {}),
+  };
+
   const assigned = command.assignments.map(({ name, value }) => [name, value] as const);
   if (argv.length === 0) {
     for (const [name, value] of assigned) state.vars.set(name, expandValue(value, context));
@@ -290,7 +307,7 @@ async function runCommand(run: Run, command: SimpleCommand, state: ShellState, s
     // `X=1 cmd` 의 값은 그 명령에만 보인다.
     const before = new Map(assigned.map(([name]) => [name, state.vars.get(name)]));
     for (const [name, value] of assigned) state.vars.set(name, expandValue(value, context));
-    status = await invoke(run, argv, state, { stdin, stdout, stderr }, joined);
+    status = await invoke(run, argv, state, inner, joined, branches);
     for (const [name, value] of before) {
       if (value === undefined) state.vars.delete(name);
       else state.vars.set(name, value);
@@ -373,6 +390,7 @@ async function invoke(
   state: ShellState,
   streams: Streams,
   joined?: ReadonlySet<number>,
+  branches?: Invocation["branches"],
 ): Promise<number> {
   let [name, ...rest] = argv as [string, ...string[]];
   if (run.dialect !== "posix" && /^[A-Za-z]:$/.test(name) && rest.length === 0) return switchDrive(run, name, state, streams);
@@ -407,6 +425,7 @@ async function invoke(
       fs: run.fs,
       home: state.home,
       control: run.options.control,
+      branches,
       state,
       resolve,
       glob: (arg) => {

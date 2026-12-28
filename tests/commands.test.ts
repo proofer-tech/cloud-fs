@@ -214,3 +214,26 @@ test("바이너리는 base64, 큰 출력은 잘라서 다음 범위를 알린다
   const second = presentOutput(data, { limit: 7, offset: first.nextOffset });
   assert.deepEqual([second.stdout, second.nextOffset], ["다라", undefined]);
 });
+
+test("cmd: 괄호 블록과 if else", async () => {
+  const { out: run, sh } = setup();
+  const out = (command: string) => run(command, "cmd");
+  const cmd = (command: string) => sh(command, "cmd");
+  assert.equal(await out("if not exist nope (echo no) else (echo yes)"), "no\n");
+  assert.equal(await out("if exist nope (echo no) else (echo yes)"), "yes\n");
+  assert.equal(await out("if a==b (echo x) else if a==a (echo y) else (echo z)"), "y\n");
+  assert.equal(await out("if a==b echo x & echo y"), "");
+  assert.equal(await out("if a==b (echo x) & echo y"), "y\n");
+  assert.equal(await out("(echo a\necho b)"), "a\nb\n");
+  assert.equal(await out("if 1==1 (\n  echo a\n  if 1==2 (echo b) else (echo c)\n) else (\n  echo d\n)"), "a\nc\n");
+  assert.equal(await out("if 1==1 (echo ^(x^)) else (echo n)"), "(x)\n");
+  assert.equal(await out('if "a)"=="a)" (echo "q)")'), '"q)"\n');
+  assert.equal(await out("echo (kept)"), "(kept)\n");
+  assert.equal(await out("(for %I in (a b) do @echo %I)& echo end"), "a\nb\nend\n");
+  assert.equal(await out("for %I in (a b) do (if %I==a (echo first) else (echo %I))"), "first\nb\n");
+  for (const bad of ["(echo a", "()", "(echo a) b", "if 1==1 (echo a) else"]) {
+    const result = await cmd(bad);
+    assert.equal(result.exitCode, 1, bad);
+    assert.equal(result.out, "", bad);
+  }
+});
