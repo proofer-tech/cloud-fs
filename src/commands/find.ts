@@ -317,8 +317,8 @@ async function forfiles(call: Invocation): Promise<number> {
         echo ? values[key.toLowerCase()]! : values[key.toLowerCase()]!.replaceAll('"', ""),
       ),
     );
-    // forfiles 는 파일마다 명령의 출력 앞에 빈 줄을 낸다.
-    if (call.dialect === "cmd") call.stdout.write("\n");
+    // forfiles 는 첫 명령의 출력 앞에 빈 줄을 한 번 낸다.
+    if (hits === 1 && call.dialect === "cmd") call.stdout.write("\n");
     if ((await call.run(argv)) !== 0) status = 1;
   }
   if (json) writeJson(call, found);
