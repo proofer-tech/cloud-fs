@@ -1,8 +1,6 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { handleMcp } from '../mcp/handler.js';
-import { TeamStore } from '../store/teams.js';
-import { VercelBlobStore } from '../store/vercel.js';
 import {
   authorize,
   authServerMetadata,
@@ -14,10 +12,11 @@ import {
   setTeamRosterLookup,
   token,
 } from './oauth.js';
+import { mountRoutes } from './mount-routes.js';
+import { services } from './services.js';
 
 // Team members sign in even when they are not on the allow lists.
-const teams = new TeamStore(new VercelBlobStore());
-setTeamRosterLookup((email) => teams.isMember(email));
+setTeamRosterLookup((email) => services.teams.isMember(email));
 
 const app = new Hono();
 
@@ -57,6 +56,8 @@ app.post('/register', register);
 app.get('/authorize', authorize);
 app.get('/oauth/google/callback', googleCallback);
 app.post('/token', token);
+
+app.route('/mount', mountRoutes(services.mounts));
 
 app.all('/mcp', (c) => handleMcp(c));
 app.all('/mcp/', (c) => handleMcp(c));

@@ -4,7 +4,7 @@
 // token can never be replayed as another.
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto';
 
-export type TokenType = 'client' | 'gstate' | 'code' | 'at' | 'rt' | 'session' | 'drive';
+export type TokenType = 'client' | 'gstate' | 'code' | 'at' | 'rt' | 'session' | 'drive' | 'mstate' | 'mpending';
 
 function rootSecret(): string {
   // No fallback to another secret: cloud-fs keys must stay independent.
