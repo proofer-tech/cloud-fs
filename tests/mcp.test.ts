@@ -17,6 +17,8 @@ const { MemoryAdapter } = await import('../src/adapters/memory/index.js');
 const user = { sub: '1', email: 'me@proofer.tech' };
 const URL_ = 'https://cfs.example/mcp';
 
+const text = (data: Uint8Array) => new TextDecoder().decode(data);
+
 async function setup() {
   const drives = new Map<string, InstanceType<typeof MemoryAdapter>>();
   const drive = (name: string) => {
@@ -166,6 +168,50 @@ test('hide_private: `_` 폴더는 목록, 찾기, 검색, 트리에서 빠진다
   // 보려면 옵션을 끈다.
   await s.sh('mount -o remount,show_private G:');
   assert.match((await s.sh('ls /g')).stdout, /_context-protocol\n_private/);
+});
+
+test('hide_private: 숨긴 폴더만 남아 못 지우면 이유를 알리고 숨긴 폴더는 그대로 둔다', async () => {
+  const s = await setup();
+  const reason = /only hidden folders .*mount -o remount,show_private G:/;
+  const cases: [string, string, string][] = [
+    ['posix', 'rmdir /g/t0/in', 't0'],
+    ['posix', 'rm -r /g/t1', 't1'],
+    ['posix', 'rm -rf /g/t2', 't2'],
+    ['cmd', 'rmdir /s /q G:\\t3', 't3'],
+    ['powershell', 'Remove-Item -Recurse G:\\t4', 't4'],
+    ['powershell', 'Remove-Item G:\\t5\\in', 't5'],
+  ];
+  for (const [i, [shell, command, dir]] of cases.entries()) {
+    // 온톨로지 폴더만 있어도 문구가 같고 이름은 나오지 않는다.
+    const hidden = `/${dir}/in/${i % 2 ? '_context-protocol' : '_keep'}/x.md`;
+    s.store.seed(hidden, { data: 'x' });
+    const failed = await s.sh(command, { shell });
+    assert.notEqual(failed.exit_code, 0, command);
+    assert.match(failed.stderr, reason, command);
+    assert.doesNotMatch(failed.stderr, /_keep|_context/, command);
+    assert.equal(text(await s.store.read(hidden)), 'x', command);
+  }
+
+  // 보이는 항목이 남은 폴더에는 붙이지 않는다.
+  s.store.seed('/mixed/_keep/x.md', { data: 'x' });
+  s.store.seed('/mixed/a.md', { data: 'a' });
+  const mixed = await s.sh('rmdir /g/mixed');
+  assert.match(mixed.stderr, /Directory not empty/);
+  assert.doesNotMatch(mixed.stderr, /hidden/);
+  const tool = await s.call('fs_rmdir', { path: 'G:/t0/in' });
+  assert.equal(tool.errno, 'ENOTEMPTY');
+  assert.match(JSON.stringify(tool), reason);
+
+  // 보이는 항목은 rm 처럼 먼저 휴지통으로 가고, 숨긴 폴더와 그 위의 폴더가 남는다.
+  const partial = await s.sh('rm -r /g/mixed');
+  assert.match(partial.stderr, reason);
+  assert.equal((await s.sh('ls -A /g/mixed')).stdout, '');
+  assert.equal(text(await s.store.read('/mixed/_keep/x.md')), 'x');
+  assert.equal((await s.sh('cfs restore G:/mixed/a.md; cat /g/mixed/a.md')).stdout, 'restored G:/mixed/a.md\na');
+
+  // 안내대로 옵션을 끄면 보이고 지울 수 있다.
+  await s.sh('mount -o remount,show_private G:');
+  assert.equal((await s.sh('ls /g/t1/in; rm -r /g/t1')).stderr, '');
 });
 
 test('_context-protocol 은 ontology 통로로 읽기만 한다', async () => {

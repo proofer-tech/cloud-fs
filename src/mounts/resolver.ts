@@ -138,7 +138,7 @@ export class UserMountTable implements Mounts {
       },
     });
     const limited = mount.mode === "ro" ? readOnly(ops) : ops;
-    return { raw: ops, ops: mount.hidePrivate ? hidePrivate(limited) : limited };
+    return { raw: ops, ops: mount.hidePrivate ? hidePrivate(limited, drive) : limited };
   }
 
   /** 끝나기 1분 전까지는 받아 둔 것을 쓴다. */

@@ -1,7 +1,7 @@
 // `_` 폴더와 `_context-protocol`(`스펙/인터페이스.md`). hide_private 마운트의 목록과 검색에서 빼고,
 // `_context-protocol` 은 직접 경로로도 막는다. 읽기는 `cfs ontology` 와 `fs_ontology` 통로로만 한다.
 
-import { VfsError } from "./errors.js";
+import { isVfsError, VfsError } from "./errors.js";
 import { nfc } from "./names.js";
 import type { FileSystemOps, Stat } from "./ops.js";
 
@@ -40,7 +40,21 @@ const PATH_ARGS: Record<string, number[]> = {
   versions: [0], text: [0], url: [0], upload_url: [0],
 };
 
-export function hidePrivate(ops: FileSystemOps): FileSystemOps {
+/**
+ * 숨긴 항목만 남아 못 지운 폴더는 목록으로는 비어 보이므로 이유와 푸는 방법을 붙인다.
+ * `_context-protocol` 일 수도 있어 이름과 개수는 적지 않는다.
+ */
+async function explainNotEmpty(ops: FileSystemOps, path: string, drive: string, error: unknown): Promise<unknown> {
+  if (!isVfsError(error, "ENOTEMPTY")) return error;
+  const left = await ops.readdir(path).catch(() => []);
+  if (left.length === 0 || !left.every(hiddenEntry)) return error;
+  return new VfsError("ENOTEMPTY", error.path, {
+    detail: `only hidden folders (names starting with _) are left in it; to see them, run in the posix shell: mount -o remount,show_private ${drive}:`,
+    cause: error,
+  });
+}
+
+export function hidePrivate(ops: FileSystemOps, drive: string): FileSystemOps {
   return new Proxy(ops, {
     get(target, name) {
       const value = Reflect.get(target, name);
@@ -49,6 +63,11 @@ export function hidePrivate(ops: FileSystemOps): FileSystemOps {
       return async (...args: unknown[]) => {
         for (const i of PATH_ARGS[name as string] ?? []) guard(String(args[i]));
         if (name === "readdir") return ((await call(...args)) as Stat[]).filter((s) => !hiddenEntry(s));
+        if (name === "rmdir") {
+          return call(...args).catch(async (error: unknown) => {
+            throw await explainNotEmpty(target, String(args[0]), drive, error);
+          });
+        }
         if (name === "search") {
           const hits = (await call(...args)) as { path: string; stat: Stat }[];
           return hits.filter((hit) => !hiddenBelow(String(args[0]), hit.path, hit.stat));
