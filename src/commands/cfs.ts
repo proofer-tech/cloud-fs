@@ -161,6 +161,9 @@ async function team(call: Invocation, argv: string[]): Promise<number> {
 
 // 휴지통
 
+const trashLine = (entry: TrashEntry, where: string) =>
+  `${entry.id}  ${entry.trashedAt?.slice(0, 16).replace("T", " ") ?? "-"}  ${where}`;
+
 async function trashList(call: Invocation, argv: string[]): Promise<number> {
   const args = parse(argv, {});
   const [where] = operands(args, 0, 1, "trash ls [drive]");
@@ -176,13 +179,14 @@ async function trashList(call: Invocation, argv: string[]): Promise<number> {
   if (args.json) writeJson(call, rows);
   else {
     for (const row of rows) {
-      call.stdout.write(`${row.id}  ${row.trashedAt?.slice(0, 16).replace("T", " ") ?? "-"}  ${row.originalPath ?? `${row.drive} ${row.name}`}\n`);
+      call.stdout.write(`${trashLine(row, row.originalPath ?? `${row.drive} ${row.name}`)}\n`);
     }
   }
   return status;
 }
 
-/** 휴지통 id 나 지우기 전 경로를 받는다. 같은 경로를 여러 번 지웠으면 가장 늦게 지운 것이다. */
+/** 휴지통 id 나 지우기 전 경로를 받는다. 같은 경로를 여러 번 지웠으면 가장 늦게 지운 것이다.
+ * 구글 내 드라이브처럼 지운 시각을 주지 않는 곳에서는 고를 근거가 없으므로, 복원하지 않고 후보 id 를 보여 준다. */
 async function restore(call: Invocation, argv: string[]): Promise<number> {
   const args = parse(argv, { drive: true });
   const [what] = operands(args, 1, 1, "restore <id|path> [--drive G:]");
@@ -204,6 +208,12 @@ async function restore(call: Invocation, argv: string[]): Promise<number> {
   });
   if (found.length === 0) {
     named.sort((a, b) => (b.entry.trashedAt ?? "").localeCompare(a.entry.trashedAt ?? ""));
+    const [first, second] = named;
+    if (second && (named.some(({ entry }) => !entry.trashedAt) || first!.entry.trashedAt === second.entry.trashedAt)) {
+      call.stderr.write(`cfs: ${named.length} items were deleted from this path and which is the latest is unknown; nothing restored. Pass one of these ids to cfs restore:\n`);
+      for (const { entry } of named) call.stderr.write(`${trashLine(entry, what!)}\n`);
+      return 1;
+    }
     if (named.length > 1) call.stderr.write(`cfs: ${named.length} items were deleted from this path; restoring the latest\n`);
     found.push(...named.slice(0, 1));
   }

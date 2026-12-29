@@ -191,6 +191,35 @@ test('cfs trash ls, restore', async () => {
   assert.match((await s.run('cfs restore G:/docs/a.md')).stderr, /not in the trash/);
 });
 
+test('cfs restore by path picks the latest only when the deletion times tell', async () => {
+  const s = await mounted();
+  const trash = (s.store as any).trash as { node: { id: string }; at?: string }[];
+  await s.out('echo old > /g/p.txt; rm /g/p.txt; echo new > /g/p.txt; rm /g/p.txt');
+  const [old, latest] = trash.map((t) => t.node.id);
+
+  // Google My Drive items come without trashedTime.
+  for (const times of [[undefined, undefined], ['2026-12-01T00:00:00Z', undefined], ['2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z']]) {
+    times.forEach((at, i) => (trash[i]!.at = at));
+    const refused = await s.run('cfs restore G:/p.txt');
+    assert.equal(refused.exitCode, 1);
+    assert.equal(refused.out, '');
+    assert.match(refused.stderr, /nothing restored/);
+    for (const id of [old, latest]) assert.ok(refused.stderr.includes(`${id}  `), refused.stderr);
+    assert.equal(trash.length, 2);
+  }
+
+  trash[0]!.at = '2026-12-01T00:00:00Z';
+  trash[1]!.at = '2026-12-02T00:00:00Z';
+  const picked = await s.run('cfs restore G:/p.txt');
+  assert.match(picked.stderr, /restoring the latest/);
+  assert.equal(await s.out('cat /g/p.txt; rm /g/p.txt'), 'new\n');
+
+  for (const t of trash) t.at = undefined;
+  assert.equal(await s.out(`cfs restore ${old}; cat /g/p.txt`), 'restored G:/p.txt\nold\n');
+  // A single match needs no time.
+  assert.equal(await s.out('mv /g/p.txt /g/q.txt; cfs restore G:/p.txt; cat /g/p.txt'), 'restored G:/p.txt\nnew\n');
+});
+
 test('cfs search, text, export, url, upload-url', async () => {
   const s = await mounted();
   assert.equal(await s.out('cfs search alpha'), 'G:/docs/a.md\n');
