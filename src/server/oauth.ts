@@ -77,6 +77,8 @@ export function setTeamRosterLookup(lookup: TeamRosterLookup) {
 async function emailAllowed(email: string, hd?: string): Promise<boolean> {
   const e = email.toLowerCase();
   if (list('ALLOWED_EMAILS').includes(e)) return true;
+  // `*` lets any Google account with a verified email in (checked by the caller).
+  if (list('ALLOWED_DOMAINS').includes('*')) return true;
   const domain = e.split('@')[1];
   if (domain && list('ALLOWED_DOMAINS').includes(domain) && hd?.toLowerCase() === domain) return true;
   return isTeamMember(e);
