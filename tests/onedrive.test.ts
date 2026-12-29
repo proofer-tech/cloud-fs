@@ -667,6 +667,28 @@ test('search 는 폴더 아래의 것만 경로와 함께 준다', async () => {
   await assert.rejects(fs.search('/밖.txt', 'x'), code('ENOTDIR'));
 });
 
+test('search 는 id 의 대소문자가 응답마다 달라도 찾는다', async () => {
+  const graph = new FakeGraph();
+  const sub = graph.add('sub', null);
+  graph.add('CONTEXT.md', '');
+  graph.add('CONTEXT-2.md', '', sub.id);
+  const http: typeof fetch = async (input, init) => {
+    const res = await graph.fetch(input, init);
+    if (!String(input).includes('/search(')) return res;
+    const body: any = await res.json();
+    for (const { parentReference: at } of body.value) {
+      at.driveId = at.driveId.toUpperCase();
+      at.id = at.id.toUpperCase();
+    }
+    return json(body);
+  };
+  // 가짜 Graph 는 id 를 그대로 찾으므로 부모 조회만 원래 표기로 되돌린다.
+  const lower: typeof fetch = (input, init) => http(String(input).replace(sub.id.toUpperCase(), sub.id), init);
+  const root = { driveId: 'd1', folderId: 'd1-root', name: 'OneDrive' };
+  const fs = new OneDriveAdapter({ root, accessToken: async () => 'at', trash: new TrashStore(new MemoryBlobStore()), fetch: lower });
+  assert.deepEqual((await fs.search('/', 'CONTEXT')).map((h) => h.path).sort(), ['/CONTEXT.md', '/sub/CONTEXT-2.md']);
+});
+
 test('quota, url, export, text', async () => {
   const graph = new FakeGraph();
   const file = graph.add('a.txt', 'A');

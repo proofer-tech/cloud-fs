@@ -43,6 +43,8 @@ const CONFLICT = "@microsoft.graph.conflictBehavior";
 const split = (path: string) => path.split("/").filter((p) => p !== "");
 const join = (parts: string[]) => "/" + parts.join("/");
 const fold = (name: string) => nfc(name).toLowerCase();
+/** Graph 는 개인 원드라이브의 같은 id 를 응답마다 다른 대소문자로 주기도 한다. 비교할 때만 쓴다. */
+const idKey = (id: string) => id.toLowerCase();
 /** 내용이 바뀔 때만 달라지는 cTag 를 판으로 쓴다. 이름 바꾸기는 쓰기 충돌이 아니다. */
 const versionOf = (item: DriveItem) => item.cTag ?? item.eTag ?? "";
 
@@ -314,7 +316,7 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
       const query = encodeURIComponent(text.replaceAll("'", "''"));
       const found = await this.graph.list<DriveItem>(`${itemPath(this.driveId, dir.id)}/search(q='${query}')`);
       // 다른 드라이브의 공유 항목이 섞여 온다.
-      const mine = found.filter((i) => (i.parentReference?.driveId ?? this.driveId) === this.driveId);
+      const mine = found.filter((i) => idKey(i.parentReference?.driveId ?? this.driveId) === idKey(this.driveId));
       const base = split(root).map(nfc);
       return (await this.locate(mine, dir.id)).map(({ item, parts }) => ({
         path: join([...base, ...parts]),
@@ -509,17 +511,18 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
 
   /** 검색 결과에는 경로가 없어서 부모를 거슬러 올라가 만든다. rootId 에 닿지 않는 것은 버린다. */
   private async locate(items: DriveItem[], rootId: string): Promise<{ item: DriveItem; parts: string[] }[]> {
+    const top = idKey(rootId);
     const folders = new Map<string, DriveItem | undefined>();
     let next = items;
     while (next.length > 0) {
       const ids = [...new Set(next.flatMap((i) => i.parentReference?.id ?? []))].filter(
-        (id) => id !== rootId && !folders.has(id),
+        (id) => idKey(id) !== top && !folders.has(idKey(id)),
       );
       next = [];
       for (let i = 0; i < ids.length; i += PARENT_BATCH) {
         const batch = ids.slice(i, i + PARENT_BATCH);
         const got = await Promise.all(batch.map((id) => this.visible(id)));
-        batch.forEach((id, n) => folders.set(id, got[n]));
+        batch.forEach((id, n) => folders.set(idKey(id), got[n]));
         next.push(...got.filter((f) => f !== undefined));
       }
     }
@@ -529,8 +532,8 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
       while (at) {
         parts.unshift(at.name);
         const parent: string | undefined = at.parentReference?.id;
-        if (parent === rootId) return [{ item, parts }];
-        at = parent === undefined ? undefined : folders.get(parent);
+        if (parent !== undefined && idKey(parent) === top) return [{ item, parts }];
+        at = parent === undefined ? undefined : folders.get(idKey(parent));
       }
       return [];
     });
