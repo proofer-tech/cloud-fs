@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { cors } from 'hono/cors';
 import { handleMcp } from '../mcp/handler.js';
 import {
@@ -13,6 +13,7 @@ import {
   token,
 } from './oauth.js';
 import { mountRoutes } from './mount-routes.js';
+import { landingPage, privacyPage, termsPage } from './pages.js';
 import { services } from './services.js';
 
 // Team members sign in even when they are not on the allow lists.
@@ -35,7 +36,7 @@ app.use('*', async (c, next) => {
   await next();
 });
 
-app.get('/', (c) => {
+const status = (c: Context) => {
   const problems = configProblems();
   return c.json({
     name: 'cloud-fs',
@@ -43,7 +44,16 @@ app.get('/', (c) => {
     configured: problems.length === 0,
     ...(problems.length ? { problems } : {}),
   });
+};
+
+// Browsers get the landing page; programs that ask for JSON keep getting the status.
+app.get('/', (c) => {
+  if (!(c.req.header('accept') ?? '').includes('text/html')) return status(c);
+  return c.html(landingPage(new URL(c.req.url).origin));
 });
+app.get('/status', status);
+app.get('/terms', (c) => c.html(termsPage()));
+app.get('/privacy', (c) => c.html(privacyPage()));
 
 // Discovery (RFC 9728 and RFC 8414), served at the root and the path-suffixed forms.
 app.get('/.well-known/oauth-protected-resource', (c) => c.json(protectedResourceMetadata(c)));
