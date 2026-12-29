@@ -40,6 +40,7 @@ const status = (c: Context) => {
   const problems = configProblems();
   return c.json({
     name: 'cloud-fs',
+    title: 'cloud file-system (cloud-fs)',
     mcp_endpoint: `${new URL(c.req.url).origin}/mcp`,
     configured: problems.length === 0,
     ...(problems.length ? { problems } : {}),

@@ -67,16 +67,16 @@ ${body}
 
 export function landingPage(origin: string): string {
   return layout(
-    'cloud-fs - AI 도구를 위한 클라우드 파일 시스템',
+    'cloud file-system (cloud-fs) - AI 도구를 위한 클라우드 파일 시스템',
     `
 <div class="hero">
 <h1>AI 도구가 내 클라우드 드라이브를<br>파일 시스템처럼 씁니다</h1>
-<p>cloud-fs 는 MCP 서버입니다. Claude 같은 AI 도구에 연결하면 구글 드라이브와 원드라이브를 드라이브 문자로 붙이고, ls, cat, cp, mv, dir, Get-ChildItem 같은 익숙한 명령으로 읽고 씁니다.</p>
+<p>cloud file-system(cloud-fs)은 MCP 서버입니다. Claude 같은 AI 도구에 연결하면 구글 드라이브와 원드라이브를 드라이브 문자로 붙이고, ls, cat, cp, mv, dir, Get-ChildItem 같은 익숙한 명령으로 읽고 씁니다.</p>
 </div>
 
 <section id="connect">
 <h2>연결하기</h2>
-<p>MCP 서버 주소는 아래와 같습니다. Claude Code 에서는 이렇게 붙입니다.</p>
+<p>MCP 서버 주소는 <code>${origin}/mcp</code> 입니다. Claude 앱에서는 커스텀 커넥터로 추가하고 이름을 cloud file-system (cloud-fs) 로 둡니다. Claude Code 에서는 이렇게 붙입니다.</p>
 <pre><code>claude mcp add --transport http cloud-fs ${origin}/mcp</code></pre>
 <p>처음 쓸 때 Google 계정으로 로그인합니다. 드라이브는 로그인한 뒤 따로 연결하며, 그때 그 드라이브의 권한을 한 번 더 허용합니다.</p>
 </section>
