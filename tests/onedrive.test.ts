@@ -831,3 +831,22 @@ test('hide_private 에서는 남은 숨긴 항목의 이름을 밝히지 않는�
   assert.deepEqual(JSON.parse(result.out).remaining, []);
   assert.doesNotMatch((await run('cfs trash ls O:', hidePrivate(breakRestore(secret.id), 'O'))).out, /_secret|s\.md/);
 });
+
+test('재귀 탐색은 폴더마다 목록 요청 하나만 쓰고, 옮긴 뒤에는 경로를 다시 묻는다', async () => {
+  const graph = new FakeGraph();
+  const a = graph.add('a', null);
+  for (const name of ['b', 'c']) graph.add('f.txt', '1', graph.add(name, null, a.id).id);
+  const adapter = new OneDriveAdapter({
+    root: { name: 'OneDrive', driveId: 'd1', folderId: 'd1-root' },
+    accessToken: async () => 'token',
+    trash: new TrashStore(new MemoryBlobStore()),
+    fetch: graph.fetch,
+  });
+  await adapter.readdir('/a');
+  const before = graph.calls.length;
+  await adapter.readdir('/a/b');
+  await adapter.readdir('/a/c');
+  assert.equal(graph.calls.length - before, 2);
+  await adapter.rename('/a/b', '/a/moved');
+  await assert.rejects(adapter.readdir('/a/b'), code('ENOENT'));
+});

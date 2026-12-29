@@ -117,3 +117,47 @@ test("cmd for: 파일 이름은 명령이 되지 않는다", async () => {
   const result = await sh("for %I in (bad\\*) do echo %~nxI", "cmd");
   assert.equal(result.out, "x & echo pwned\n");
 });
+
+test("locate, find 는 형제 폴더를 함께 받아도 순서가 같다", async () => {
+  const { drive, out } = await setup();
+  for (let i = 0; i < 30; i++) drive.seed(`/wide/d${String(i).padStart(2, "0")}/in/f.txt`, { data: "" });
+  const read = drive.readdir.bind(drive);
+  let running = 0;
+  let most = 0;
+  drive.readdir = async (path) => {
+    most = Math.max(most, ++running);
+    // 뒤에 부른 것이 먼저 끝나게 한다.
+    await new Promise((resolve) => setTimeout(resolve, path.endsWith("0") ? 5 : 1));
+    running--;
+    return read(path);
+  };
+  const expected = Array.from({ length: 30 }, (_, i) => `G:/wide/d${String(i).padStart(2, "0")}/in/f.txt\n`).join("");
+  assert.equal(await out("locate f.txt"), expected);
+  assert.ok(most > 1 && most <= 9, String(most));
+  assert.equal(await out("find wide -name f.txt"), expected.replaceAll("G:/", ""));
+});
+
+test("시간 한도를 넘으면 그때까지의 출력과 안내를 주고 뒤 명령은 돌리지 않는다", async () => {
+  const drive = new MemoryAdapter();
+  drive.seed("/a/one.md", { data: "" });
+  drive.seed("/b/deep/three.md", { data: "" });
+  drive.seed("/b/two.md", { data: "" });
+  const read = drive.readdir.bind(drive);
+  // `/b/deep` 을 읽기 전에 시간이 다 지나가게 한다.
+  drive.readdir = async (path) => {
+    if (path === "/b") await new Promise((resolve) => setTimeout(resolve, 80));
+    return read(path);
+  };
+  const result = await exec("mkdir /g/made; find /g -name '*.md' > /g/out.txt; mkdir /g/later; echo after", {
+    mounts: staticMounts({ G: drive }),
+    registry: createRegistry(),
+    limit: { at: Date.now() + 40, seconds: 240 },
+  });
+  assert.equal(result.exitCode, 124);
+  assert.match(result.stderr, /^cfs: stopped at the 240s time limit while running `find /);
+  assert.equal(result.stderr.split("\n").length, 2, result.stderr);
+  assert.equal(text(result.stdout), "");
+  assert.equal((await drive.stat("/made")).kind, "dir");
+  await assert.rejects(drive.stat("/later"));
+  assert.match(text(await drive.read("/out.txt")), /one\.md/);
+});

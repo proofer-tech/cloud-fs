@@ -1,6 +1,8 @@
 // Drive v3 REST 클라이언트. gdrive-mcp 의 src/drive.ts 를 바탕으로 했다. 모든 호출은 `send` 하나를
 // 거치며 supportsAllDrives 가 붙는다. 지우기는 휴지통(trashed=true)뿐이고 영구 삭제와 권한 호출은 없다.
 
+import { retrying } from "../retry.js";
+
 const API = "https://www.googleapis.com/drive/v3";
 const UPLOAD = "https://www.googleapis.com/upload/drive/v3";
 
@@ -68,10 +70,10 @@ export class DriveClient {
     const token = await this.accessToken();
     let res: Response;
     try {
-      res = await this.http(target.toString(), {
-        ...init,
-        headers: { authorization: `Bearer ${token}`, ...init.headers },
-      });
+      res = await retrying(
+        () => this.http(target.toString(), { ...init, headers: { authorization: `Bearer ${token}`, ...init.headers } }),
+        init.method,
+      );
     } catch (error) {
       throw new DriveError(0, "network", `Drive API request failed: ${(error as Error).message}`);
     }

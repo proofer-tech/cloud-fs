@@ -223,6 +223,7 @@ async function grep(call: Invocation): Promise<number> {
       const options = {
         filter: (e: { name: string; stat: { kind: string } }) => e.stat.kind !== "dir" || !excludeDir.some((m) => m(e.name)),
         onError: report,
+        ahead: true,
       };
       for await (const e of walk(call, path, target, options)) {
         // `-r` 은 바로가기를 따라가지 않는다.
@@ -257,7 +258,7 @@ async function cmdFiles(call: Invocation, args: readonly string[], recursive: bo
     const matches = nameMatcher(pattern ?? arg.slice(at + 1));
     for (const start of hasWildcard(base) ? await call.glob(base) : [base]) {
       const root = call.resolve(start);
-      for await (const e of walk(call, root, formatPath(root), { onError })) {
+      for await (const e of walk(call, root, formatPath(root), { onError, ahead: true })) {
         if (e.stat.kind !== "dir" && matches(e.name)) out.push(formatPath(e.path, "cmd"));
       }
     }

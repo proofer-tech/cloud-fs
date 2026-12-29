@@ -44,6 +44,14 @@ export interface OntologyEntry {
   data?: Uint8Array;
 }
 
+/** exec 의 시간 한도를 넘었다. 더는 드라이브를 부르지 않는다. */
+export class TimeLimit extends Error {
+  constructor() {
+    super("time limit reached");
+    this.name = "TimeLimit";
+  }
+}
+
 export class ShellFs {
   /** 이번 exec 에서 난 쓰기 충돌. */
   readonly conflicts: Conflict[] = [];
@@ -51,10 +59,16 @@ export class ShellFs {
   private readonly byId = new Map<string, string>();
   /** `cfs ws use` 로 바꾼 워크스페이스. exec 를 시작한 워크스페이스 그대로면 undefined. */
   switched?: string;
+  /** 한도를 넘어 거절한 연산이 있다. */
+  expired = false;
+  /** 이미 모은 출력을 쓰는 동안은 한도를 보지 않는다. */
+  finishing = false;
 
   constructor(
     private readonly mounts: Mounts,
     private readonly workspace?: string,
+    /** 이 시각(ms)이 지나면 새 연산을 시작하지 않는다. */
+    private readonly deadline = Infinity,
   ) {}
 
   async stat(path: CfsPath): Promise<Stat> {
@@ -226,6 +240,10 @@ export class ShellFs {
    */
   async at<T>(path: CfsPath, call: (ops: FileSystemOps, inner: string) => Promise<T>): Promise<T> {
     this.assertInDrive(path, "EPERM");
+    if (!this.finishing && Date.now() >= this.deadline) {
+      this.expired = true;
+      throw new TimeLimit();
+    }
     const ops = await this.mounts.get(path.drive!, path.workspace ?? this.switched);
     if (!ops) throw new VfsError("ENOENT", formatPath(path));
     try {

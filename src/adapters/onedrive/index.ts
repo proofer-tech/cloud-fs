@@ -100,6 +100,8 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
   private readonly rootId: string;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly log: TrashStore;
+  /** readdir 에서 본 폴더의 id. 아래로 내려갈 때 경로를 다시 묻지 않는다. 옮기거나 지우면 비운다. */
+  private readonly listed = new Map<string, string>();
 
   constructor(options: OneDriveOptions) {
     this.graph = new GraphClient(options.accessToken, options.fetch ?? ((input, init) => fetch(input, init)));
@@ -117,9 +119,18 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
 
   readdir(path: string): Promise<Stat[]> {
     return this.guard(path, async () => {
-      const dir = await this.entry(path);
-      this.assertDirectory(dir, path);
-      return (await this.graph.children(this.driveId, dir.id)).map((item) => this.toStat(item));
+      const parts = split(path).map(nfc);
+      let id = this.listed.get(join(parts));
+      if (id === undefined) {
+        const dir = await this.entry(path);
+        this.assertDirectory(dir, path);
+        id = dir.id;
+      }
+      const items = await this.graph.children(this.driveId, id);
+      for (const item of items) {
+        if (item.folder && !item.remoteItem) this.listed.set(join([...parts, nfc(item.name)]), item.id);
+      }
+      return items.map((item) => this.toStat(item));
     });
   }
 
@@ -185,6 +196,7 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
 
   rename(from: string, to: string, replace = false): Promise<void> {
     return this.guard(from, async () => {
+      this.listed.clear();
       const fromParts = split(from);
       const toParts = split(to);
       if (fromParts.length === 0) throw new VfsError("EPERM", from);
@@ -508,6 +520,7 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
    * 지우지도 않는다. item 은 지우기 전의 이름과 자리를 담고 있어야 한다.
    */
   private async trash(item: DriveItem, batch?: string): Promise<void> {
+    this.listed.clear();
     await this.log.add(this.driveId, {
       id: item.id,
       name: item.name,

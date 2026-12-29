@@ -691,3 +691,14 @@ test('동의로 만든 마운트의 driveId, folderId 가 어댑터의 루트가
   assert.deepEqual(await names('Q:/'), ['_비공개', 'a.txt']);
   await assert.rejects(shell.write(resolvePath('P:/a.txt'), bytes('x')), code('EROFS'));
 });
+
+test('재귀 탐색은 폴더마다 목록 요청 하나만 쓴다', async () => {
+  const { drive, fs } = setup();
+  const a = drive.add('a', FOLDER);
+  for (const name of ['b', 'c']) drive.add('f.txt', 'text/plain', drive.add(name, FOLDER, a.id).id, { text: '1' });
+  await fs.readdir('/a');
+  const before = drive.calls.length;
+  await fs.readdir('/a/b');
+  await fs.readdir('/a/c');
+  assert.equal(drive.calls.length - before, 2);
+});

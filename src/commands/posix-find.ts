@@ -12,7 +12,7 @@ import { isVfsError, VfsError } from "../vfs/errors.js";
 import { nfc } from "../vfs/names.js";
 import type { Stat } from "../vfs/ops.js";
 import { formatPath, type CfsPath } from "../vfs/path.js";
-import { canonical, childLabel, encoder, entryJson, list, writeJson, type Entry } from "./common.js";
+import { canonical, childLabel, encoder, entryJson, list, listing, writeJson, type Entry } from "./common.js";
 import { lsDate } from "./list.js";
 import { compile } from "./search.js";
 
@@ -652,9 +652,13 @@ export async function find(call: Invocation): Promise<number> {
     }
   };
 
+  // `-delete`, `-exec` 는 탐색 중에 드라이브를 바꿀 수 있고, `-prune` 한 폴더는 읽지 않아야 한다.
+  const changes = argv.some((a) => /^-(delete|exec|execdir|ok|okdir|prune|quit)$/.test(a));
+  const folders = changes ? undefined : listing(call);
+
   const children = async (node: Node): Promise<Entry[]> => {
     try {
-      const entries = await list(call, node.path);
+      const entries = await (folders ? folders.take(node.path) : list(call, node.path));
       // 가상 루트의 항목은 드라이브라서 경로를 다시 만든다.
       if (node.path.drive !== null) return entries;
       return entries.map((e) => ({ ...e, path: call.resolve(`/${e.name}`) }));
@@ -673,7 +677,11 @@ export async function find(call: Invocation): Promise<number> {
       if (state.prune) descend = false;
     }
     if (descend && !state.quit) {
-      for (const entry of await children(node)) {
+      const entries = await children(node);
+      if (node.path.drive !== null && node.depth + 1 < program.maxDepth) {
+        folders?.ahead(entries.filter((e) => e.stat.kind === "dir").map((e) => e.path));
+      }
+      for (const entry of entries) {
         const label = childLabel(node.label, entry.name);
         await visit({ ...entry, label, depth: node.depth + 1, start: node.start });
         if (state.quit) break;

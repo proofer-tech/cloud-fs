@@ -375,6 +375,7 @@ async function childItems(call: Invocation): Promise<number> {
         }
         const options = {
           maxDepth: depth === undefined ? undefined : count(depth, "depth") + 1,
+          ahead: true,
           onError: (error: unknown, label: string) => {
             call.report(error, label);
             status = 1;

@@ -64,10 +64,61 @@ export interface WalkEntry extends Entry {
 
 export interface WalkOptions {
   maxDepth?: number;
+  /** 목록을 미리 받는다. 탐색하면서 바꾸지 않는 명령만 켠다. */
+  ahead?: boolean;
   /** false 면 그 항목과 아래를 뺀다. */
   filter?: (entry: Entry) => boolean;
   /** 읽지 못한 폴더. 빈 결과로 감추지 않는다. */
   onError: (error: unknown, label: string) => void;
+}
+
+/** 탐색할 때 동시에 받는 폴더 목록의 수. */
+const AHEAD = 8;
+
+/**
+ * 곧 들어갈 폴더의 목록을 미리 받는다. 돌려주는 순서와 내용은 하나씩 받을 때와 같다.
+ * 탐색하는 동안 폴더를 바꾸는 명령에는 쓰지 않는다. 바꾸기 전의 목록을 보게 된다.
+ */
+export function listing(call: Invocation) {
+  const started = new Map<string, Promise<Entry[]>>();
+  const waiting = new Map<string, CfsPath>();
+  let running = 0;
+  const key = (path: CfsPath) => formatPath(path);
+  const start = (id: string, path: CfsPath) => {
+    waiting.delete(id);
+    running++;
+    const result = list(call, path);
+    started.set(id, result);
+    // 실패는 가져갈 때 알린다.
+    const done = () => {
+      running--;
+      fill();
+    };
+    result.then(done, done);
+    return result;
+  };
+  const fill = () => {
+    for (const [id, path] of waiting) {
+      if (running >= AHEAD) return;
+      start(id, path);
+    }
+  };
+  return {
+    ahead(paths: CfsPath[]): void {
+      for (const path of paths) waiting.set(key(path), path);
+      fill();
+    },
+    take(path: CfsPath): Promise<Entry[]> {
+      const id = key(path);
+      const result = started.get(id) ?? start(id, path);
+      started.delete(id);
+      return result;
+    },
+    /** 중간에 그만두면 아직 시작하지 않은 것은 받지 않는다. */
+    stop(): void {
+      waiting.clear();
+    },
+  };
 }
 
 /** 폴더 아래 전부를 앞에서부터 돈다. 바로가기는 따라 들어가지 않는다. */
@@ -76,22 +127,30 @@ export async function* walk(
   root: CfsPath,
   label: string,
   options: WalkOptions,
-  depth = 1,
 ): AsyncGenerator<WalkEntry> {
-  let entries: Entry[];
-  try {
-    entries = await list(call, root);
-  } catch (error) {
-    options.onError(error, label);
-    return;
-  }
-  for (const entry of entries) {
-    if (options.filter && !options.filter(entry)) continue;
-    const here = { ...entry, label: childLabel(label, entry.name), depth };
-    yield here;
-    if (entry.stat.kind === "dir" && depth < (options.maxDepth ?? Infinity)) {
-      yield* walk(call, entry.path, here.label, options, depth + 1);
+  const folders = options.ahead ? listing(call) : undefined;
+  const maxDepth = options.maxDepth ?? Infinity;
+  async function* visit(folder: CfsPath, label: string, depth: number): AsyncGenerator<WalkEntry> {
+    let entries: Entry[];
+    try {
+      entries = await (folders ? folders.take(folder) : list(call, folder));
+    } catch (error) {
+      options.onError(error, label);
+      return;
     }
+    if (options.filter) entries = entries.filter(options.filter);
+    const enters = (entry: Entry) => entry.stat.kind === "dir" && depth < maxDepth;
+    folders?.ahead(entries.filter(enters).map((entry) => entry.path));
+    for (const entry of entries) {
+      const here = { ...entry, label: childLabel(label, entry.name), depth };
+      yield here;
+      if (enters(entry)) yield* visit(entry.path, here.label, depth + 1);
+    }
+  }
+  try {
+    yield* visit(root, label, 1);
+  } finally {
+    folders?.stop();
   }
 }
 

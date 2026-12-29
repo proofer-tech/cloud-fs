@@ -274,6 +274,12 @@ async function runFs(services: Services, caller: Caller, tool: FsTool, args: Arg
   return (await services.sessions.exclusive(user.sub, sessionId, async (state) => ({ result: await work(state) }))).result;
 }
 
+/**
+ * exec 가 스스로 멈추는 시간. 함수 한도(300초)와 Claude Code 가 소식 없는 도구를 끊는 시간(300초)보다
+ * 먼저 답해야 어디까지 했는지 알릴 수 있다.
+ */
+const EXEC_SECONDS = 240;
+
 interface ExecArgs {
   command: string;
   shell?: "auto" | "posix" | "cmd" | "powershell";
@@ -285,6 +291,8 @@ interface ExecArgs {
 
 async function runExec(services: Services, caller: Caller, args: ExecArgs) {
   const { user, sessionId } = caller;
+  // 앞 호출을 기다린 시간도 한도에 든다.
+  const limit = { at: Date.now() + EXEC_SECONDS * 1000, seconds: EXEC_SECONDS };
   const turn = await services.sessions.exclusive(user.sub, sessionId, async (state) => {
     const at = await place(services, user, state, args.workspace);
     const shared = options(services, user, at);
@@ -296,7 +304,7 @@ async function runExec(services: Services, caller: Caller, args: ExecArgs) {
       }
       shared.cwd = cwd;
     }
-    const run = await exec(args.command, { ...shared, stdin: args.stdin }, args.shell ?? "auto");
+    const run = await exec(args.command, { ...shared, stdin: args.stdin, limit }, args.shell ?? "auto");
     const out = presentOutput(run.stdout, { offset: args.offset });
     const errors = presentOutput(new TextEncoder().encode(at.warning + run.stderr));
     const payload = {
@@ -359,7 +367,9 @@ export function registerTools(server: McpServer, services: Services, caller: Cal
     "exec",
     {
       description:
-        "Run a command line against the mounted drives, like a shell (ls, cp, grep, dir, Get-ChildItem, cfs ...). The session keeps the current directory and workspace.",
+        "Run a command line against the mounted drives, like a shell (ls, cp, grep, dir, Get-ChildItem, cfs ...). The session keeps the current directory and workspace. " +
+        `A command stops after ${EXEC_SECONDS}s (exit code 124) and keeps what it already changed. ` +
+        "If the call itself times out or the connection drops, the server may still have run it: check the result before running it again.",
       inputSchema: {
         command: z.string(),
         shell: z.enum(["auto", "posix", "cmd", "powershell"]).optional(),

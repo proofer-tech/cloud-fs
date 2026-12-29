@@ -135,7 +135,9 @@ export class GoogleDriveAdapter implements RequiredOps, Pick<OptionalOps, Implem
   readdir(path: string): Promise<Stat[]> {
     return this.guard(path, async () => {
       const dir = await this.directory(path);
-      return (await this.drive.children(dir)).map((meta) => this.toStat(meta));
+      const children = await this.drive.children(dir);
+      this.rememberFolders(dir, children);
+      return children.map((meta) => this.toStat(meta));
     });
   }
 
@@ -489,6 +491,18 @@ export class GoogleDriveAdapter implements RequiredOps, Pick<OptionalOps, Implem
     const exact = entries(await this.drive.children(parent, forms)).filter((e) => nfc(e.name) === name);
     const candidates = exact.length > 0 ? exact : entries(await this.drive.children(parent));
     return findByName(candidates, name, path)?.meta;
+  }
+
+  /** 목록에서 본 하위 폴더는 이름으로 다시 묻지 않는다. 같은 이름이 둘이면 이름 규칙에 맡긴다. */
+  private rememberFolders(parent: FileMeta, children: FileMeta[]): void {
+    let names = this.cache.get(parent.id);
+    if (!names) this.cache.set(parent.id, (names = new Map()));
+    const all = entries(children);
+    const count = new Map<string, number>();
+    for (const e of all) count.set(nfc(e.name), (count.get(nfc(e.name)) ?? 0) + 1);
+    for (const { name, meta } of all) {
+      if (meta.mimeType === FOLDER && count.get(nfc(name)) === 1) names.set(nfc(name), Promise.resolve(meta));
+    }
   }
 
   private forget(...parents: (string | undefined)[]): void {

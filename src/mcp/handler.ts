@@ -29,8 +29,10 @@ export async function handleMcp(c: Context, build: (ctx: RequestContext) => Retu
   if (!sessionId) return rpcError(c, 404, -32001, 'Session not found');
 
   const server = build({ sub: auth.sub, email: auth.em, sessionId });
+  // Claude Code drops a request whose response headers take more than 60s. An SSE response sends them at once.
+  const calling = (Array.isArray(body) ? body : [body]).some((m) => (m as { method?: unknown } | null)?.method === 'tools/call');
   // The SDK's own session mode keeps state in memory, so it stays off here.
-  const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+  const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: !calling });
   await server.connect(transport);
   const res = await transport.handleRequest(c.req.raw, { parsedBody: body });
   if (initializing && res.ok) res.headers.set('mcp-session-id', header);

@@ -31,7 +31,7 @@ async function locate(call: Invocation): Promise<number> {
   const root: CfsPath = { ...call.state.cwd, drive: null, segments: [], trailingSlash: false };
   for (const drive of await call.fs.readdir(root)) {
     const path = call.resolve(`/${drive.name}`);
-    for await (const e of walk(call, path, formatPath(path).replace(/\/$/, ""), { onError })) {
+    for await (const e of walk(call, path, formatPath(path).replace(/\/$/, ""), { onError, ahead: true })) {
       if (!matchers.some((m) => m(e))) continue;
       hits++;
       if (json) found.push(entryJson(e.path, e.stat));
@@ -55,7 +55,7 @@ async function whereis(call: Invocation): Promise<number> {
     call.report(error, label);
     status = 1;
   };
-  for await (const e of walk(call, root, formatPath(root).replace(/\/$/, ""), { onError })) {
+  for await (const e of walk(call, root, formatPath(root).replace(/\/$/, ""), { onError, ahead: true })) {
     const dot = e.name.lastIndexOf(".");
     const stem = dot > 0 ? e.name.slice(0, dot) : e.name;
     for (const [name, found] of hits) if (e.name === name || stem === name) found.push(e.label);
@@ -80,7 +80,7 @@ async function where(call: Invocation): Promise<number> {
     call.report(error, label);
     status = 1;
   };
-  for await (const e of walk(call, root, formatPath(root), { onError, maxDepth: top === undefined ? 1 : undefined })) {
+  for await (const e of walk(call, root, formatPath(root), { onError, maxDepth: top === undefined ? 1 : undefined, ahead: true })) {
     if (e.stat.kind === "dir" || !matchers.some((m) => m(e.name))) continue;
     hits++;
     if (json) found.push(entryJson(e.path, e.stat));

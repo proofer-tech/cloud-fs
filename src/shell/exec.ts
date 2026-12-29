@@ -7,7 +7,7 @@ import { ShellSyntaxError, type ForLoop, type Pipeline, type Script, type Simple
 import { parseCmd } from "./cmd.js";
 import { detectDialect } from "./detect.js";
 import { expandValue, expandWord, globText, lookupVariable, type ExpandContext } from "./expand.js";
-import { isNullDevice, ShellFs, type Conflict, type Mounts } from "./fs.js";
+import { isNullDevice, ShellFs, TimeLimit, type Conflict, type Mounts } from "./fs.js";
 import { escapeGlob } from "./glob.js";
 import { Input, Output } from "./io.js";
 import { iterate } from "./forloop.js";
@@ -43,6 +43,8 @@ export interface ExecOptions {
   dirStack?: CfsPath[];
   /** cmd 의 드라이브별 현재 위치. 앞 exec 의 결과를 넘기면 이어진다. */
   driveCwd?: Record<string, string[]>;
+  /** 시간 한도. `at`(ms)이 지나면 남은 일을 하지 않고 `seconds` 를 알린다. */
+  limit?: { at: number; seconds: number };
 }
 
 export interface ExecResult {
@@ -66,6 +68,8 @@ interface Run {
   dialect: Dialect;
   fs: ShellFs;
   errno?: Errno;
+  /** 시간 한도에 걸린 명령. */
+  stoppedAt?: string;
 }
 
 const PARSERS: Record<Dialect, (source: string) => Script> = {
@@ -76,7 +80,7 @@ const PARSERS: Record<Dialect, (source: string) => Script> = {
 
 export async function exec(source: string, options: ExecOptions, shell: Dialect | "auto" = "posix"): Promise<ExecResult> {
   const dialect = shell === "auto" ? detectDialect(source) : shell;
-  const run: Run = { options, dialect, fs: new ShellFs(options.mounts, options.workspace) };
+  const run: Run = { options, dialect, fs: new ShellFs(options.mounts, options.workspace, options.limit?.at) };
   const state: ShellState = {
     workspace: options.workspace,
     home: options.home,
@@ -109,6 +113,15 @@ export async function exec(source: string, options: ExecOptions, shell: Dialect 
     streams.stderr.write(`cfs: conflict: ${c.path} changed since it was read; saved as ${c.copyPath}\n`);
   }
 
+  if (run.fs.expired) {
+    const during = run.stoppedAt ? ` while running \`${run.stoppedAt}\`` : "";
+    streams.stderr.write(
+      `cfs: stopped at the ${options.limit!.seconds}s time limit${during}. The output is partial and later commands did not run. ` +
+        "Changes made before this are kept: check them before running it again. To finish in time, search a narrower folder.\n",
+    );
+    state.status = 124;
+  }
+
   return {
     stdout: streams.stdout.bytes(),
     stderr: new TextDecoder().decode(streams.stderr.bytes()),
@@ -133,6 +146,7 @@ async function runScript(run: Run, script: Script, state: ShellState, streams: S
 }
 
 async function runPipeline(run: Run, pipeline: Pipeline, state: ShellState, streams: Streams): Promise<void> {
+  if (run.fs.expired) return;
   if (pipeline.length === 1) {
     state.status = await runCommand(run, pipeline[0]!, state, streams);
     return;
@@ -197,6 +211,8 @@ function notFound(dialect: Dialect, name: string): { stderr: string; exitCode: n
 }
 
 function describe(run: Run, error: unknown, name: string, path?: string): { stderr: string; exitCode: number } {
+  // 한도 안내는 exec 끝에 한 번만 낸다.
+  if (error instanceof TimeLimit) return { stderr: "", exitCode: 124 };
   if (error instanceof UsageError) {
     // cmd 의 에러 문구에는 명령 이름이 붙지 않는다.
     const prefix = run.dialect === "cmd" ? "" : `${name}: `;
@@ -385,6 +401,8 @@ async function runFor(run: Run, loop: ForLoop, state: ShellState, streams: Strea
 
 /** 리다이렉트로 모은 출력을 쓴다. 쓰기에 실패하면 exit 1 이다. */
 async function close(run: Run, sinks: FileSink[], stderr: Output, status: number): Promise<number> {
+  // 리다이렉트는 대상을 이미 비웠으므로 한도를 넘었어도 모은 출력은 쓴다.
+  run.fs.finishing = true;
   for (const sink of sinks) {
     const data = sink.output.bytes();
     if (data.length === 0) continue;
@@ -397,6 +415,7 @@ async function close(run: Run, sinks: FileSink[], stderr: Output, status: number
       status = failed.exitCode;
     }
   }
+  run.fs.finishing = false;
   return status;
 }
 
@@ -510,5 +529,7 @@ async function invoke(
     const failed = describe(run, error, shown);
     streams.stderr.write(failed.stderr);
     return failed.exitCode;
+  } finally {
+    if (run.fs.expired) run.stoppedAt ??= argv.join(" ").slice(0, 200);
   }
 }

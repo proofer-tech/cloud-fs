@@ -52,8 +52,8 @@ async function setup() {
   const token = seal('at', { sub: user.sub, em: user.email, aud: URL_, exp: nowSec() + 600 });
   let session: string | undefined;
   let id = 0;
-  const rpc = async (method: string, params: unknown) => {
-    const res = await app.request(URL_, {
+  const send = async (method: string, params: unknown) =>
+    app.request(URL_, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${token}`,
@@ -63,9 +63,14 @@ async function setup() {
       },
       body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }),
     });
+  const rpc = async (method: string, params: unknown) => {
+    const res = await send(method, params);
     assert.equal(res.status, 200, await res.clone().text());
     session ??= res.headers.get('mcp-session-id') ?? undefined;
-    return ((await res.json()) as any).result;
+    // 도구 호출은 SSE, 나머지는 JSON 으로 온다.
+    const body = await res.text();
+    const data = res.headers.get('content-type')?.startsWith('text/event-stream') ? /^data: (\{.*)$/m.exec(body)![1]! : body;
+    return (JSON.parse(data) as any).result;
   };
   await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } });
   const call = async (name: string, args: Record<string, unknown> = {}) => {
@@ -80,7 +85,7 @@ async function setup() {
   store.seed('/_private/secret.md', { data: 'alpha secret\n' });
   store.seed('/_context-protocol/SCHEMA.md', { data: 'alpha schema\n' });
   store.seed('/docs/_index.md', { data: 'index\n' });
-  return { rpc, call, sh, store, services };
+  return { send, rpc, call, sh, store, services };
 }
 
 test('exec: stdout, stderr, exit_code, cwd 를 돌려주고 세션이 위치를 기억한다', async () => {
@@ -241,4 +246,16 @@ test('_context-protocol 은 ontology 통로로 읽기만 한다', async () => {
   assert.equal(new TextDecoder().decode(await s.store.read('/_context-protocol/SCHEMA.md')), 'alpha schema\n');
   // 통로는 `..` 로 밖에 나가지 않는다.
   assert.equal((await s.call('fs_ontology', { path: 'G:/../docs/a.md' })).errno, 'ENOENT');
+});
+
+test('도구 호출은 결과를 기다리지 않고 SSE 헤더를 보낸다', async () => {
+  const s = await setup();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  const read = s.store.readdir.bind(s.store);
+  s.store.readdir = async (path) => (await held, read(path));
+  const res = await s.send('tools/call', { name: 'exec', arguments: { command: 'ls /g/docs', shell: 'posix' } });
+  assert.match(res.headers.get('content-type')!, /^text\/event-stream/);
+  release();
+  assert.match(await res.text(), /a\.md/);
 });

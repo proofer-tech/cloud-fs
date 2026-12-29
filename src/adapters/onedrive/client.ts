@@ -2,6 +2,7 @@
 // 업로드 주소, 다운로드 주소, 복사 진행 주소는 Graph 밖이라 `external` 로 토큰 없이 부른다.
 // 지우기는 DELETE(휴지통)뿐이고 영구 삭제와 권한 호출은 없다.
 
+import { retrying } from "../retry.js";
 import { findByName } from "../../vfs/names.js";
 
 const API = "https://graph.microsoft.com/v1.0";
@@ -61,7 +62,7 @@ export class GraphClient {
   private async request(url: string, init: Init): Promise<Response> {
     let res: Response;
     try {
-      res = await this.http(url, init);
+      res = await retrying(() => this.http(url, init), init.method);
     } catch (error) {
       throw new GraphError(0, "network", `Graph request failed: ${(error as Error).message}`);
     }
