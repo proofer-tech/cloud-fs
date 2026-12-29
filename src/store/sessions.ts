@@ -75,6 +75,19 @@ export class SessionStore {
   }
 
   /**
+   * 이 세션에서 마운트 원본마다 context-protocol 워크스페이스인지 판정한 결과.
+   * 위치 상태와 따로 두어 줄을 서지 않고 더한다.
+   */
+  workspaceMarks(sub: string, sid: string) {
+    const blob = `sessions/${segment(sub)}/${segment(sid)}.workspaces.json`;
+    return {
+      read: async () => (await readJson<Record<string, boolean>>(this.blobs, blob)) ?? {},
+      add: (marks: Record<string, boolean>) =>
+        updateJson<Record<string, boolean>, void>(this.blobs, blob, (current) => ({ value: { ...current, ...marks }, result: undefined })),
+    };
+  }
+
+  /**
    * 차례를 기다려 work 를 하나만 돌린다. work 가 돌려준 state 를 저장하면서 차례를 넘긴다.
    * work 가 던지면 state 는 그대로 두고 차례만 넘긴다.
    */

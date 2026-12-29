@@ -63,8 +63,8 @@ async function place(services: Services, user: User, state: SessionState, reques
   };
 }
 
-function options(services: Services, user: User, at: Place) {
-  const { mounts, control } = services.session(user, at.workspace);
+function options(services: Services, { user, sessionId }: Caller, at: Place) {
+  const { mounts, control } = services.session(user, at.workspace, sessionId);
   return {
     mounts,
     control,
@@ -240,7 +240,7 @@ async function runFs(services: Services, caller: Caller, tool: FsTool, args: Arg
   const work = async (state: SessionState) => {
     const at = await place(services, user, state, args.workspace);
     const call = tool.call(args);
-    const shared = options(services, user, at);
+    const shared = options(services, caller, at);
     const run = (command: ReturnType<FsTool["call"]>): Promise<ExecResult> =>
       exec("", { ...shared, argv: argv(command), stdin: command.stdin }, "posix");
 
@@ -295,7 +295,7 @@ async function runExec(services: Services, caller: Caller, args: ExecArgs) {
   const limit = { at: Date.now() + EXEC_SECONDS * 1000, seconds: EXEC_SECONDS };
   const turn = await services.sessions.exclusive(user.sub, sessionId, async (state) => {
     const at = await place(services, user, state, args.workspace);
-    const shared = options(services, user, at);
+    const shared = options(services, caller, at);
     if (args.cwd !== undefined) {
       const cwd = resolvePath(args.cwd, { cwd: at.cwd, home: at.home, dialect: "powershell" });
       const stat = await new ShellFs(shared.mounts, at.workspace).stat(cwd);
@@ -337,7 +337,7 @@ async function runExec(services: Services, caller: Caller, args: ExecArgs) {
 async function runOntology(services: Services, caller: Caller, args: { path?: string; offset?: number; workspace?: string }) {
   const state = await services.sessions.read(caller.user.sub, caller.sessionId);
   const at = await place(services, caller.user, state, args.workspace);
-  const shared = options(services, caller.user, at);
+  const shared = options(services, caller, at);
   const warnings = at.warning ? { warnings: at.warning.trimEnd() } : {};
   if (args.path === undefined) {
     const run = await exec("", { ...shared, argv: ["cfs", "ontology", "--json"] }, "posix");

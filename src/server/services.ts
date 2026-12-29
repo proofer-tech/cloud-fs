@@ -38,16 +38,18 @@ export function createServices(blobs: BlobStore, overrides: Partial<Pick<MountDe
   const mounts = new MountService(deps);
   const teamAdmin = new TeamService(teams);
   const mountTable = (user: User, workspace?: string) => new UserMountTable(deps, adapters, user, workspace);
+  const sessions = new SessionStore(blobs);
   return {
     teams,
-    sessions: new SessionStore(blobs),
+    sessions,
     mounts,
     teamAdmin,
     mountTable,
     /** exec 에 넘길 마운트와 관리 통로. 같은 표를 봐야 mount 변경이 바로 보인다. */
-    session: (user: User, workspace?: string) => {
+    session: (user: User, workspace?: string, sessionId?: string) => {
       const table = mountTable(user, workspace);
-      return { mounts: table, control: userControl(user, table, mounts, teamAdmin) };
+      const marks = sessionId === undefined ? undefined : sessions.workspaceMarks(user.sub, sessionId);
+      return { mounts: table, control: userControl(user, table, mounts, teamAdmin, marks) };
     },
   };
 }

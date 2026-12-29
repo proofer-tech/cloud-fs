@@ -25,6 +25,8 @@ export interface WorkspaceInfo {
 /** `workspace` 는 생략하면 개인이 아니라 부르는 쪽의 현재 워크스페이스를 넘겨야 한다. */
 export interface Control {
   drives(workspace: string): Promise<DriveInfo[]>;
+  /** context-protocol 워크스페이스로 판정된 드라이브. 판정하지 못하면 빠질 뿐 실패하지 않는다. */
+  contextWorkspaces(workspace: string): Promise<string[]>;
   home(workspace: string): Promise<CfsPath | undefined>;
   /** 서비스 로그인 링크를 돌려준다. 표는 동의를 마쳐야 바뀐다. */
   mount(request: MountRequest): Promise<{ loginUrl: string }>;

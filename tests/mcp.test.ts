@@ -19,7 +19,7 @@ const URL_ = 'https://cfs.example/mcp';
 
 const text = (data: Uint8Array) => new TextDecoder().decode(data);
 
-async function setup() {
+async function setup(context?: string) {
   const drives = new Map<string, InstanceType<typeof MemoryAdapter>>();
   const drive = (name: string) => {
     if (!drives.has(name)) drives.set(name, new MemoryAdapter());
@@ -72,7 +72,10 @@ async function setup() {
     const data = res.headers.get('content-type')?.startsWith('text/event-stream') ? /^data: (\{.*)$/m.exec(body)![1]! : body;
     return (JSON.parse(data) as any).result;
   };
-  await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } });
+  const store = drive('r');
+  if (context !== undefined) store.seed('/CONTEXT.md', { data: context });
+  const initialize = () => rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } });
+  const hello = await initialize();
   const call = async (name: string, args: Record<string, unknown> = {}) => {
     const result = await rpc('tools/call', { name, arguments: args });
     assert.ok(result.structuredContent?.workspace, `${name}: ${JSON.stringify(result)}`);
@@ -80,12 +83,11 @@ async function setup() {
   };
   const sh = (command: string, extra: Record<string, unknown> = {}) => call('exec', { command, shell: 'posix', ...extra });
 
-  const store = drive('r');
   store.seed('/docs/a.md', { data: 'alpha\n' });
   store.seed('/_private/secret.md', { data: 'alpha secret\n' });
   store.seed('/_context-protocol/SCHEMA.md', { data: 'alpha schema\n' });
   store.seed('/docs/_index.md', { data: 'index\n' });
-  return { send, rpc, call, sh, store, services };
+  return { send, rpc, call, sh, store, services, hello, initialize };
 }
 
 test('exec: stdout, stderr, exit_code, cwd 를 돌려주고 세션이 위치를 기억한다', async () => {
@@ -258,4 +260,38 @@ test('도구 호출은 결과를 기다리지 않고 SSE 헤더를 보낸다', a
   assert.match(res.headers.get('content-type')!, /^text\/event-stream/);
   release();
   assert.match(await res.text(), /a\.md/);
+});
+
+const NOTICE = 'G: is a context-protocol workspace. Read G:/CONTEXT.md first; use cloud-fs only for it.';
+
+test('ws_access: cloud-fs 인 마운트가 있으면 instructions 와 mount 출력에 안내가 나온다', async () => {
+  const s = await setup('---\nws_access: cloud-fs\nws_access_source: "gdrive:r"\n---\n# 본문\n');
+  assert.equal(s.hello.instructions, `context-protocol workspaces: G:\n${NOTICE}`);
+  // initialize 때 판정한 결과를 세션이 기억해 다시 읽지 않는다.
+  let reads = 0;
+  const read = s.store.read.bind(s.store);
+  s.store.read = async (...args) => (reads++, read(...args));
+  for (let i = 0; i < 2; i++) assert.match((await s.sh('mount')).stdout, new RegExp(`^gdrive:r on G: .*\n${NOTICE}\n$`));
+  assert.equal(reads, 0);
+  assert.equal((await s.sh('mount --json')).stdout.includes('context-protocol'), false);
+});
+
+test('워크스페이스가 아니면 instructions 가 없고 mount 출력도 그대로다', async () => {
+  for (const context of [undefined, '---\nws_backend: gdrive\n---\n', '---\nws_access: cloud-fs\nws_access_source: gdrive:other\n---\n']) {
+    const s = await setup(context);
+    assert.equal('instructions' in s.hello, false, context);
+    assert.match((await s.sh('mount')).stdout, /^gdrive:r on G: [^\n]*\n$/, context);
+  }
+});
+
+test('CONTEXT.md 를 읽지 못해도 initialize 와 mount 는 되고, 읽히면 안내가 나온다', async () => {
+  const s = await setup();
+  s.store.seed('/CONTEXT.md', { data: '---\nws_access: cloud-fs\n---\n' });
+  const read = s.store.read.bind(s.store);
+  s.store.read = async () => {
+    throw new Error('service is down');
+  };
+  assert.equal('instructions' in (await s.initialize()), false);
+  s.store.read = read;
+  assert.match((await s.initialize()).instructions, /Read G:\/CONTEXT\.md first/);
 });

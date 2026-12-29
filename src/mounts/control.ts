@@ -6,8 +6,15 @@ import type { User } from "./context.js";
 import type { UserMountTable } from "./resolver.js";
 import type { MountService } from "./service.js";
 import type { TeamService } from "./teams.js";
+import { contextWorkspaces, type WorkspaceMarks } from "./workspaces.js";
 
-export function userControl(user: User, table: UserMountTable, mounts: MountService, teams: TeamService): Control {
+export function userControl(
+  user: User,
+  table: UserMountTable,
+  mounts: MountService,
+  teams: TeamService,
+  marks?: WorkspaceMarks,
+): Control {
   return {
     drives: async (workspace) =>
       (await table.entries(workspace)).map((entry) => ({
@@ -19,6 +26,7 @@ export function userControl(user: User, table: UserMountTable, mounts: MountServ
         isDefault: entry.isDefault,
         account: entry.account?.slice(entry.account.indexOf(":") + 1),
       })),
+    contextWorkspaces: (workspace) => contextWorkspaces(table, workspace, marks),
     home: (workspace) => table.home(workspace).then((home) => home && { ...home, workspace: undefined }),
     mount: (request) => mounts.request(user, request),
     unmount: (drive, workspace) => mounts.unmount(user, drive, workspace),

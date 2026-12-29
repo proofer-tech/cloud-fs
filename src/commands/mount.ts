@@ -7,6 +7,7 @@
 import type { RootRequest } from "../mounts/provider.js";
 import { parseDrive } from "../mounts/context.js";
 import type { MountRequest } from "../mounts/service.js";
+import { workspaceNotice } from "../mounts/workspaces.js";
 import type { DriveInfo } from "../shell/control.js";
 import { UsageError, type CommandRegistry, type Invocation } from "../shell/registry.js";
 import type { Service } from "../store/mounts.js";
@@ -109,7 +110,13 @@ async function mount(call: Invocation): Promise<number> {
     if (options.length > 0) throw new UsageError("mount: a drive source is required");
     const list = (await drives(call)).filter((d) => type === undefined || d.service === type);
     if (json) writeJson(call, list);
-    else for (const d of list) call.stdout.write(`${d.service}:${d.root} on ${shownName(d.drive)} type ${d.service} (${flags(d)})\n`);
+    else if (list.length > 0) {
+      const guided = await requireControl(call).contextWorkspaces(workspaceOf(call));
+      for (const d of list) {
+        call.stdout.write(`${d.service}:${d.root} on ${shownName(d.drive)} type ${d.service} (${flags(d)})\n`);
+        if (guided.includes(d.drive)) call.stdout.write(`${workspaceNotice(d.drive)}\n`);
+      }
+    }
     return 0;
   }
   if (args.length > 2) throw new UsageError(`mount: extra operand '${args[2]}'`);
