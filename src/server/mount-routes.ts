@@ -38,12 +38,12 @@ const failed = (c: Context, message: string, status: 400 | 403 | 500 = 400) =>
     status,
   );
 
-/** 동의 버튼을 두 번 누르면 같은 링크로 콜백이 두 번 오고, 브라우저에는 둘째 응답만 남는다. */
+/** 동의나 Connect 버튼을 두 번 누르면 같은 요청이 두 번 오고, 브라우저에는 둘째 응답만 남는다. */
 const duplicate = (c: Context) =>
   page(
     c,
     "This link was already used",
-    `<p>An earlier response for this link is being processed or is already finished, so this one was ignored. This happens when the consent button is clicked twice.</p>
+    `<p>An earlier response for this link is being processed or is already finished, so this one was ignored. This happens when a button is clicked twice.</p>
 <p>Run <code>mount</code> to see whether the drive is connected. If it is not, run the mount command again to get a new link.</p>`,
     409,
   );
@@ -67,6 +67,19 @@ function logFailure(q: Record<string, string>, details: Record<string, string | 
 
 export function mountRoutes(service: MountService): Hono {
   const app = new Hono();
+
+  /** 같은 값으로 겹쳐 온 요청은 하나만 처리한다. 실패하면 만료 전까지 다시 쓸 수 있게 되돌린다. */
+  const once = async (c: Context, state: MountState, raw: string, exp: number, work: () => Promise<Response>) => {
+    // 처리하는 동안 둘째 요청이 올 수 있어 시작하기 전에 기록한다.
+    if (!(await service.claim(state, raw, exp))) return duplicate(c);
+    let res: Response | undefined;
+    try {
+      res = await work();
+      return res;
+    } finally {
+      if (!res?.ok) await service.release(state, raw);
+    }
+  };
 
   const finish = async (c: Context, state: MountState, consent: Consent) => {
     let done: Completed;
@@ -120,22 +133,15 @@ export function mountRoutes(service: MountService): Hono {
       return failed(c, `Sign-in was not completed: ${clip(q.error, CODE_LIMIT)}${reason && ` - ${reason}`}`);
     }
     if (!q.code) return failed(c, "The sign-in returned no code.");
-    // 코드를 교환하는 동안 둘째 콜백이 올 수 있어 교환하기 전에 기록한다.
-    if (!(await service.claim(state, q.state!))) return duplicate(c);
-    let res: Response | undefined;
-    try {
-      res = await accept(c, state, q);
-      return res;
-    } finally {
-      if (!res?.ok) await service.release(state, q.state!);
-    }
+    return once(c, state, q.state!, state.exp, () => accept(c, state, q));
   });
 
   app.post("/confirm", async (c) => {
     const form = await c.req.parseBody();
-    const pending = unseal<Pending>("mpending", typeof form.pending === "string" ? form.pending : undefined);
+    const raw = typeof form.pending === "string" ? form.pending : "";
+    const pending = unseal<Pending>("mpending", raw);
     if (!pending || pending.exp < nowSec()) return failed(c, "This confirmation expired.");
-    return finish(c, pending.state, pending.consent);
+    return once(c, pending.state, raw, pending.exp, () => finish(c, pending.state, pending.consent));
   });
 
   return app;

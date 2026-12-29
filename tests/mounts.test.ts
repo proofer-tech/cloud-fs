@@ -268,6 +268,40 @@ test('two consents arriving together for one link mount once, and expired links 
   assert.equal(await s.mounts.linkClaimed('9', 'new'), true);
 });
 
+const confirmation = async (s: ReturnType<typeof setup>, url: string, account: string) => {
+  const html = await (await s.consent(url, account)).text();
+  const pending = /name="pending" value="([^"]+)"/.exec(html)![1]!;
+  return () =>
+    s.app.request('/confirm', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ pending }).toString(),
+    });
+};
+
+test('confirming twice, together or in turn, mounts once', async () => {
+  const s = setup();
+  const { loginUrl } = await s.service.request(admin, { service: 'gdrive' });
+  const confirm = await confirmation(s, loginUrl, 'someone@else.com');
+  const both = await Promise.all([confirm(), confirm()]);
+  assert.deepEqual(both.map((r) => r.status).sort(), [200, 409]);
+  const later = await confirm();
+  assert.equal(later.status, 409);
+  assert.match(await later.text(), /already used/);
+  assert.deepEqual(Object.keys((await s.mounts.readUser(admin.sub)).mounts), ['G']);
+});
+
+test('a confirmation that failed to mount can be tried again', async () => {
+  const s = setup();
+  const { loginUrl } = await s.service.request(admin, { service: 'gdrive' });
+  const confirm = await confirmation(s, loginUrl, 'someone@else.com');
+  s.revoked.add('rt:someone@else.com');
+  assert.equal((await confirm()).status, 403);
+  s.revoked.clear();
+  assert.equal((await confirm()).status, 200);
+  assert.deepEqual(Object.keys((await s.mounts.readUser(admin.sub)).mounts), ['G']);
+});
+
 // ---------- 팀 관리 ----------
 
 test('only admins change the roster and team mounts', async () => {

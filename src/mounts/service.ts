@@ -47,8 +47,8 @@ export interface Completed {
   rootName: string;
 }
 
-/** state 원문 대신 저장하는 값. */
-const linkId = (state: string) => createHash("sha256").update(state).digest("base64url");
+/** state 나 확인 값의 원문 대신 저장하는 값. */
+const linkId = (raw: string) => createHash("sha256").update(raw).digest("base64url");
 
 export class MountService {
   constructor(private readonly deps: MountDeps) {}
@@ -88,9 +88,9 @@ export class MountService {
     return opened && opened.exp >= nowSec() && opened.service === service ? opened : undefined;
   }
 
-  /** 이 링크로 돌아온 첫 동의면 true. 같은 링크의 동의가 겹치면 하나만 처리하게 한다. */
-  claim(state: MountState, raw: string): Promise<boolean> {
-    return this.deps.mounts.claimLink(state.sub, linkId(raw), state.exp, nowSec());
+  /** 봉인한 값(state 나 확인 값)을 처음 쓰는 요청이면 true. 같은 값이 겹쳐 오면 하나만 처리하게 한다. */
+  claim(state: MountState, raw: string, exp: number): Promise<boolean> {
+    return this.deps.mounts.claimLink(state.sub, linkId(raw), exp, nowSec());
   }
 
   release(state: MountState, raw: string): Promise<void> {
