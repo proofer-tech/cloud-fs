@@ -1,5 +1,6 @@
 // mount 흐름과 마운트 표 변경. 개인 표는 본인이, 팀 표는 팀 관리자만 바꾼다.
 
+import { createHash } from "node:crypto";
 import { unseal, nowSec } from "../server/crypto.js";
 import type { Mount, Service } from "../store/mounts.js";
 import { VfsError } from "../vfs/errors.js";
@@ -46,6 +47,9 @@ export interface Completed {
   rootName: string;
 }
 
+/** state 원문 대신 저장하는 값. */
+const linkId = (state: string) => createHash("sha256").update(state).digest("base64url");
+
 export class MountService {
   constructor(private readonly deps: MountDeps) {}
 
@@ -82,6 +86,19 @@ export class MountService {
   openState(service: string, state: string | undefined): MountState | undefined {
     const opened = unseal<MountState>("mstate", state);
     return opened && opened.exp >= nowSec() && opened.service === service ? opened : undefined;
+  }
+
+  /** 이 링크로 돌아온 첫 동의면 true. 같은 링크의 동의가 겹치면 하나만 처리하게 한다. */
+  claim(state: MountState, raw: string): Promise<boolean> {
+    return this.deps.mounts.claimLink(state.sub, linkId(raw), state.exp, nowSec());
+  }
+
+  release(state: MountState, raw: string): Promise<void> {
+    return this.deps.mounts.releaseLink(state.sub, linkId(raw));
+  }
+
+  claimed(state: MountState, raw: string): Promise<boolean> {
+    return this.deps.mounts.linkClaimed(state.sub, linkId(raw));
   }
 
   exchange(state: MountState, code: string): Promise<Consent> {

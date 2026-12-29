@@ -50,6 +50,7 @@ export interface TeamMounts {
 export const accountKey = (service: Service, email: string) => `${service}:${email.toLowerCase()}`;
 
 const userPath = (sub: string) => `users/${segment(sub)}/mounts.json`;
+const linksPath = (sub: string) => `users/${segment(sub)}/links.json`;
 const teamPath = (team: string) => `teams/${segment(teamKey(team))}/mounts.json`;
 
 const emptyUser = (): UserMounts => ({ mounts: {}, accounts: {}, teamAccounts: {} });
@@ -94,6 +95,31 @@ export class MountStore {
     // 다른 사용자나 다른 계정의 봉인 값을 옮겨 붙인 것은 받지 않는다.
     if (!opened || opened.sub !== sub || opened.key !== key) throw new Error(`cannot open stored token for ${key}`);
     return opened.t;
+  }
+
+  /**
+   * 로그인 링크 하나를 처음 쓰는 요청만 true 를 받는다. 동시에 와도 하나만 true 다.
+   * 만료된 링크는 콜백이 먼저 거절하므로 기록에서 지운다.
+   */
+  async claimLink(sub: string, link: string, exp: number, now: number): Promise<boolean> {
+    return updateJson<Record<string, number>, boolean>(this.blobs, linksPath(sub), (current) => {
+      if (current && Object.hasOwn(current, link)) return { result: false };
+      const live = Object.entries(current ?? {}).filter(([, until]) => until >= now);
+      return { value: Object.fromEntries([...live, [link, exp]]), result: true };
+    });
+  }
+
+  /** 처리에 실패한 링크는 만료 전까지 다시 쓸 수 있게 되돌린다. */
+  async releaseLink(sub: string, link: string): Promise<void> {
+    await updateJson<Record<string, number>, void>(this.blobs, linksPath(sub), (current) => {
+      if (!current || !Object.hasOwn(current, link)) return { result: undefined };
+      const { [link]: _, ...rest } = current;
+      return { value: rest, result: undefined };
+    });
+  }
+
+  async linkClaimed(sub: string, link: string): Promise<boolean> {
+    return Object.hasOwn((await readJson<Record<string, number>>(this.blobs, linksPath(sub))) ?? {}, link);
   }
 
   async readTeam(team: string): Promise<TeamMounts> {

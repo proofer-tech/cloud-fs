@@ -12,13 +12,15 @@ import { isVfsError } from "../vfs/errors.js";
 import { nowSec, seal, unseal } from "./crypto.js";
 
 const CONFIRM_TTL = 600;
+const CODE_LIMIT = 100;
+const DESCRIPTION_LIMIT = 500;
 
 type Pending = { state: MountState; consent: Consent; exp: number };
 
 const escapeHtml = (s: string) =>
   s.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]!);
 
-function page(c: Context, title: string, body: string, status: 200 | 400 | 403 | 500 = 200) {
+function page(c: Context, title: string, body: string, status: 200 | 400 | 403 | 409 | 500 = 200) {
   c.header("Cache-Control", "no-store");
   c.header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'");
   c.header("Referrer-Policy", "no-referrer");
@@ -29,7 +31,39 @@ function page(c: Context, title: string, body: string, status: 200 | 400 | 403 |
 }
 
 const failed = (c: Context, message: string, status: 400 | 403 | 500 = 400) =>
-  page(c, "Drive was not connected", `<p>${escapeHtml(message)}</p>`, status);
+  page(
+    c,
+    "Drive was not connected",
+    `<p>${escapeHtml(message)}</p><p>Run the mount command again, or the command that gave you this link, to get a new link.</p>`,
+    status,
+  );
+
+/** 동의 버튼을 두 번 누르면 같은 링크로 콜백이 두 번 오고, 브라우저에는 둘째 응답만 남는다. */
+const duplicate = (c: Context) =>
+  page(
+    c,
+    "This link was already used",
+    `<p>An earlier response for this link is being processed or is already finished, so this one was ignored. This happens when the consent button is clicked twice.</p>
+<p>Run <code>mount</code> to see whether the drive is connected. If it is not, run the mount command again to get a new link.</p>`,
+    409,
+  );
+
+/** 서비스가 보낸 글을 한 줄로 만들고 길이를 제한한다. */
+function clip(text: string, limit: number): string {
+  const chars = [...text.replace(/[\p{Cc}\p{Zl}\p{Zp}\s]+/gu, " ").trim()];
+  return chars.length > limit ? `${chars.slice(0, limit).join("")}...` : chars.join("");
+}
+
+/** 콜백 실패를 로그에 남긴다. 설명에 code 나 state 가 섞여 와도 지운다. */
+function logFailure(q: Record<string, string>, details: Record<string, string | boolean>) {
+  const hide = (text: string) =>
+    [q.code, q.state].reduce<string>((left, secret) => (secret ? left.replaceAll(secret, "[redacted]") : left), text);
+  const entries = Object.entries(details).map(([key, value]) => [
+    key,
+    typeof value === "string" ? clip(hide(value), key === "error" ? CODE_LIMIT : DESCRIPTION_LIMIT) : value,
+  ]);
+  console.error(`mount callback failed ${JSON.stringify(Object.fromEntries(entries))}`);
+}
 
 export function mountRoutes(service: MountService): Hono {
   const app = new Hono();
@@ -50,17 +84,14 @@ export function mountRoutes(service: MountService): Hono {
     );
   };
 
-  app.get("/:service/callback", async (c) => {
-    const q = c.req.query();
-    const state = service.openState(c.req.param("service"), q.state);
-    if (!state) return failed(c, "This link is invalid or expired. Run the mount command again.");
-    if (q.error) return failed(c, `Sign-in was not completed: ${q.error}`);
-    if (!q.code) return failed(c, "The sign-in returned no code.");
+  /** 코드를 교환하고, 같은 계정이면 바로 마운트하고 다른 계정이면 확인을 받는다. */
+  const accept = async (c: Context, state: MountState, q: Record<string, string>): Promise<Response> => {
     let consent: Consent;
     try {
-      consent = await service.exchange(state, q.code);
+      consent = await service.exchange(state, q.code!);
     } catch (error) {
       if (!isVfsError(error)) throw error;
+      logFailure(q, { service: state.service, error: error.code, description: error.message, validState: true });
       return failed(c, error.message);
     }
     if (consent.email.toLowerCase() === state.email.toLowerCase()) return finish(c, state, consent);
@@ -74,12 +105,36 @@ export function mountRoutes(service: MountService): Hono {
 <p>If you did not start this yourself as ${escapeHtml(state.email)}, close this window.</p>
 <form method="post" action="/mount/confirm"><input type="hidden" name="pending" value="${escapeHtml(pending)}"><button type="submit">Connect</button></form>`,
     );
+  };
+
+  app.get("/:service/callback", async (c) => {
+    const q = c.req.query();
+    const name = c.req.param("service");
+    const state = service.openState(name, q.state);
+    const description = q.error_description ?? "";
+    if (q.error) logFailure(q, { service: name, error: q.error, description, validState: Boolean(state) });
+    if (!state) return failed(c, "This link is invalid or expired.");
+    if (q.error) {
+      if (await service.claimed(state, q.state!)) return duplicate(c);
+      const reason = clip(description, DESCRIPTION_LIMIT);
+      return failed(c, `Sign-in was not completed: ${clip(q.error, CODE_LIMIT)}${reason && ` - ${reason}`}`);
+    }
+    if (!q.code) return failed(c, "The sign-in returned no code.");
+    // 코드를 교환하는 동안 둘째 콜백이 올 수 있어 교환하기 전에 기록한다.
+    if (!(await service.claim(state, q.state!))) return duplicate(c);
+    let res: Response | undefined;
+    try {
+      res = await accept(c, state, q);
+      return res;
+    } finally {
+      if (!res?.ok) await service.release(state, q.state!);
+    }
   });
 
   app.post("/confirm", async (c) => {
     const form = await c.req.parseBody();
     const pending = unseal<Pending>("mpending", typeof form.pending === "string" ? form.pending : undefined);
-    if (!pending || pending.exp < nowSec()) return failed(c, "This confirmation expired. Run the mount command again.");
+    if (!pending || pending.exp < nowSec()) return failed(c, "This confirmation expired.");
     return finish(c, pending.state, pending.consent);
   });
 

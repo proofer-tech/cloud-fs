@@ -168,7 +168,7 @@ test('a consent by another account waits for confirmation and names the cloud-fs
   const html = await res.text();
   assert.match(html, /admin@proofer\.tech/);
   assert.match(html, /someone@else\.com/);
-  assert.equal(s.blobs.blobs.size, 0);
+  assert.deepEqual(await s.mounts.readUser(admin.sub), { mounts: {}, accounts: {}, teamAccounts: {} });
 
   const pending = /name="pending" value="([^"]+)"/.exec(html)![1]!;
   const done = await s.app.request('/confirm', {
@@ -178,6 +178,94 @@ test('a consent by another account waits for confirmation and names the cloud-fs
   });
   assert.equal(done.status, 200);
   assert.equal((await s.mounts.readUser(admin.sub)).mounts.G!.account, 'gdrive:someone@else.com');
+});
+
+// ---------- 콜백 실패와 겹친 콜백 ----------
+
+const callback = (s: ReturnType<typeof setup>, query: Record<string, string>) =>
+  s.app.request(`/gdrive/callback?${new URLSearchParams(query)}`);
+
+test('a failed sign-in shows the escaped, clipped description and logs it without code or state', async (t) => {
+  const s = setup();
+  const log = t.mock.method(console, 'error', () => {});
+  const { loginUrl } = await s.service.request(admin, { service: 'gdrive' });
+  const state = s.stateOf(loginUrl);
+  const res = await callback(s, {
+    state,
+    code: 'secret-code',
+    error: 'server_error',
+    error_description: `AADSTS1: <script>x</script>\nsecret-code ${state} ${'가'.repeat(2000)}TAIL`,
+  });
+  const html = await res.text();
+  assert.equal(res.status, 400);
+  assert.match(html, /server_error - AADSTS1: &lt;script&gt;x&lt;\/script&gt;/);
+  assert.doesNotMatch(html, /<script|TAIL/);
+  assert.match(html, /Run the mount command again/);
+
+  assert.equal(log.mock.callCount(), 1);
+  const line = String((log.mock.calls[0]!.arguments as unknown[])[0]);
+  assert.match(line, /"service":"gdrive","error":"server_error","description":"AADSTS1: /);
+  assert.ok(!line.includes(state) && !line.includes('secret-code') && !line.includes('\n') && !line.includes('TAIL'));
+  assert.ok(line.length < 800);
+
+  // 오류로 끝난 링크는 아직 쓰지 않은 것이라 다시 동의할 수 있다.
+  assert.equal((await callback(s, { state, code: admin.email })).status, 200);
+});
+
+test('an expired link does not show the description but still logs it', async (t) => {
+  const s = setup();
+  const log = t.mock.method(console, 'error', () => {});
+  const res = await callback(s, { state: 'x', error: 'access_denied', error_description: 'call this number' });
+  assert.equal(res.status, 400);
+  assert.doesNotMatch(await res.text(), /call this number/);
+  assert.match(String((log.mock.calls[0]!.arguments as unknown[])[0]), /call this number.*"validState":false/);
+});
+
+test('a second callback for the same link explains itself and mounts nothing more', async (t) => {
+  const s = setup();
+  t.mock.method(console, 'error', () => {});
+  const { loginUrl } = await s.service.request(admin, { service: 'gdrive' });
+  const state = s.stateOf(loginUrl);
+
+  // 첫 콜백이 코드를 교환하는 동안 둘째가 온다.
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let started!: () => void;
+  const exchanging = new Promise<void>((resolve) => (started = resolve));
+  const exchange = s.service.exchange.bind(s.service);
+  t.mock.method(s.service, 'exchange', async (...args: Parameters<typeof exchange>) => {
+    started();
+    await gate;
+    return exchange(...args);
+  });
+  const first = callback(s, { state, code: admin.email });
+  await exchanging;
+  const repeats: Record<string, string>[] = [{ state, error: 'server_error' }, { state, code: admin.email }];
+  for (const query of repeats) {
+    const second = await callback(s, query);
+    assert.equal(second.status, 409);
+    const html = await second.text();
+    assert.match(html, /already used/);
+    assert.match(html, /<code>mount<\/code>.*run the mount command again/s);
+  }
+  release();
+  assert.equal((await first).status, 200);
+  assert.equal((await callback(s, { state, error: 'server_error' })).status, 409);
+  assert.deepEqual(Object.keys((await s.mounts.readUser(admin.sub)).mounts), ['G']);
+  assert.ok(![...s.blobs.blobs.values()].some((b) => b.text.includes(state)), 'the state itself is not stored');
+});
+
+test('two consents arriving together for one link mount once, and expired links are forgotten', async () => {
+  const s = setup();
+  const { loginUrl } = await s.service.request(admin, { service: 'gdrive' });
+  const both = await Promise.all([s.consent(loginUrl, admin.email), s.consent(loginUrl, admin.email)]);
+  assert.deepEqual(both.map((r) => r.status).sort(), [200, 409]);
+  assert.deepEqual(Object.keys((await s.mounts.readUser(admin.sub)).mounts), ['G']);
+
+  assert.equal(await s.mounts.claimLink('9', 'old', 10, 5), true);
+  assert.equal(await s.mounts.claimLink('9', 'new', 20, 11), true);
+  assert.equal(await s.mounts.linkClaimed('9', 'old'), false);
+  assert.equal(await s.mounts.linkClaimed('9', 'new'), true);
 });
 
 // ---------- 팀 관리 ----------
