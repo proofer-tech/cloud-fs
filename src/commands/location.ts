@@ -112,15 +112,23 @@ async function readlink(call: Invocation): Promise<number> {
   if (args.length === 0) missingOperand();
   let status = 0;
   for (const arg of args) {
-    const path = call.resolve(arg);
-    const stat = await tryStat(call, path);
-    // GNU readlink 는 링크가 아니면 말없이 1 이다.
-    if (stat?.kind !== "symlink") {
+    try {
+      const path = call.resolve(arg);
+      const stat = await tryStat(call, path);
+      // GNU readlink 는 링크가 아니면 말없이 1 이다.
+      if (stat?.kind !== "symlink") {
+        status = 1;
+        continue;
+      }
+      const target = await call.fs.at(path, (ops, inner) => {
+        if (!ops.readlink) throw new VfsError("ENOTSUP", inner);
+        return ops.readlink(inner);
+      });
+      call.stdout.write(`${formatPath({ ...path, segments: target.split("/").filter(Boolean) })}\n`);
+    } catch (error) {
+      call.report(error, arg);
       status = 1;
-      continue;
     }
-    const target = await call.fs.at(path, (ops, inner) => ops.readlink!(inner));
-    call.stdout.write(`${formatPath({ ...path, segments: target.split("/").filter(Boolean) })}\n`);
   }
   return status;
 }

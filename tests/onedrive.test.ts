@@ -19,6 +19,8 @@ const { TrashStore } = await import('../src/store/trash.js');
 const { staticMounts, ShellFs } = await import('../src/shell/fs.js');
 const { isVfsError } = await import('../src/vfs/errors.js');
 const { resolvePath } = await import('../src/vfs/path.js');
+const { createRegistry } = await import('../src/commands/index.js');
+const { exec } = await import('../src/shell/exec.js');
 
 const GRAPH = 'https://graph.microsoft.com/v1.0';
 
@@ -503,6 +505,46 @@ test('symlink 는 ENOTSUP 이고 바로가기는 빈 폴더로 보이지 않는�
   assert.equal((await fs.stat('/shared')).kind, 'symlink');
   await assert.rejects(fs.readdir('/shared'), code('ENOTSUP'));
   await assert.rejects(fs.stat('/shared/x'), code('ENOTSUP'));
+});
+
+test('바로가기의 대상을 읽지 못해도 ls -l, find, cp -r 이 나머지 항목을 처리한다', async () => {
+  const graph = new FakeGraph();
+  const dir = graph.add('d', null);
+  graph.add('a.txt', 'a', dir.id);
+  graph.add('m-shared', null, dir.id, { remote: true });
+  graph.add('z.txt', 'z', dir.id);
+  const options = { mounts: staticMounts({ O: adapter(graph) }), registry: createRegistry(), cwd: resolvePath('O:/') };
+  const sh = async (command: string) => {
+    const result = await exec(command, options, 'posix');
+    return { out: text(result.stdout), err: result.stderr, exit: result.exitCode };
+  };
+  const lines = (out: string) => out.trimEnd().split('\n');
+
+  const ls = await sh('ls -l d');
+  assert.equal(ls.exit, 0, ls.err);
+  assert.deepEqual(lines(ls.out).slice(1).map((l) => l.split(' ').at(-1)), ['a.txt', 'm-shared', 'z.txt']);
+  assert.match(ls.out, /^l.* m-shared$/m);
+
+  const listed = await sh('find d -mindepth 1 -ls');
+  assert.equal(listed.exit, 0, listed.err);
+  assert.deepEqual(lines(listed.out).map((l) => l.split(' ').at(-1)), ['d/a.txt', 'd/m-shared', 'd/z.txt']);
+  const printed = await sh("find d -mindepth 1 -printf '%f[%l]\\n'");
+  assert.deepEqual([printed.out, printed.exit], ['a.txt[]\nm-shared[]\nz.txt[]\n', 0]);
+
+  // 고를 수 없는 것과 복사하지 못한 것은 알리고 이어간다.
+  const named = await sh("find d -lname x -print -o -name '*.txt' -print");
+  assert.deepEqual([named.out, named.exit], ['d/a.txt\nd/z.txt\n', 1]);
+  const read = await sh('readlink d/m-shared d/m-shared');
+  assert.equal(read.exit, 1);
+  assert.equal(read.err.match(/^readlink: d\/m-shared: Operation not supported$/gm)?.length, 2);
+  const cp = await sh('cp -r d e');
+  assert.equal(cp.exit, 1);
+  assert.match(cp.err, /m-shared: Operation not supported/);
+  assert.equal((await sh('ls e')).out, 'a.txt\nz.txt\n');
+
+  // 같은 exec 에서 먼저 읽은 파일이 있어도 바로가기 이름을 바꾼다.
+  const mv = await sh('cat d/a.txt && mv d/m-shared d/n-shared && ls d');
+  assert.deepEqual([mv.out, mv.exit], ['aa.txt\nn-shared\nz.txt\n', 0], mv.err);
 });
 
 test('루트: 내 원드라이브, 문서 라이브러리의 id, 주소, 이름', async () => {

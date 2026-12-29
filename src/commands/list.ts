@@ -1,5 +1,6 @@
 // 목록과 트리: ls, dir, Get-ChildItem, tree. 방언마다 출력 형식이 다르고 폴더 훑기는 `common.ts` 를 쓴다.
 
+import { linkTarget } from "../shell/fs.js";
 import { statObject } from "../shell/objects.js";
 import { UsageError, type CommandRegistry, type Invocation } from "../shell/registry.js";
 import { isVfsError } from "../vfs/errors.js";
@@ -98,8 +99,15 @@ async function ls(call: Invocation): Promise<number> {
       }
       let target = "";
       if (e.stat.kind === "symlink") {
-        const to = await call.fs.at(e.path, async (ops, inner) => ops.readlink?.(inner));
-        if (to !== undefined) target = ` -> ${formatPath({ ...e.path, segments: to.split("/").filter(Boolean) })}`;
+        // 대상을 읽지 못해도 이 항목과 나머지를 보여 준다.
+        try {
+          const to = await call.fs.at(e.path, linkTarget);
+          if (to !== undefined) target = ` -> ${formatPath({ ...e.path, segments: to.split("/").filter(Boolean) })}`;
+        } catch (error) {
+          if (!isVfsError(error)) throw error;
+          call.report(error, formatPath(e.path));
+          status ||= 1;
+        }
       }
       const owner = call.has("noOwner") ? "" : " cfs";
       const group = call.has("noGroup") ? "" : " cfs";

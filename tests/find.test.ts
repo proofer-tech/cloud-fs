@@ -48,6 +48,20 @@ test("find: -type l, -lname, -quit, -prune, 쉼표, 괄호", async () => {
   assert.equal(await out("find docs -regex '.*/\\(a\\|b\\)\\.[a-z]+'"), "docs/a.md\ndocs/sub/b.txt\n");
 });
 
+test("대상이 사라진 링크가 있어도 ls -l 과 find 가 끝까지 보여 준다", async () => {
+  const { sh, drive } = await setup();
+  await drive.symlink("/docs/a.md", "/docs/broken");
+  await drive.unlink("/docs/a.md");
+  for (const command of ["ls -l docs", "find docs -maxdepth 1 -ls"]) {
+    const result = await sh(command);
+    assert.equal(result.exitCode, 1, command);
+    assert.match(result.stderr, /docs\/broken: No such file or directory/);
+    assert.match(result.out, /broken\n/);
+    assert.match(result.out, /link -> .*docs\/sub\n/);
+    assert.match(result.out, /sub\n/);
+  }
+});
+
 test("find: -mmin, -newermt, -newer", async () => {
   const { out, drive } = await setup();
   await drive.utimens("/docs/a.md", "2020-01-01T00:00:00.000Z");

@@ -278,11 +278,23 @@ export class ShellFs {
   }
 }
 
+/** 링크 대상의 마운트 안 경로. 대상을 알려 줄 수 없는 드라이브(원드라이브 바로가기 등)면 undefined 다. */
+export async function linkTarget(ops: FileSystemOps, path: string): Promise<string | undefined> {
+  try {
+    return await ops.readlink?.(path);
+  } catch (error) {
+    if (isVfsError(error, "ENOTSUP")) return undefined;
+    throw error;
+  }
+}
+
 /** read, write 가 링크를 따라가므로 판도 대상의 것을 본다. */
 export async function follow(ops: FileSystemOps, path: string): Promise<Stat> {
   let stat = await ops.stat(path);
-  for (let depth = 0; stat.kind === "symlink" && ops.readlink && depth < 8; depth++) {
-    path = await ops.readlink(path);
+  for (let depth = 0; stat.kind === "symlink" && depth < 8; depth++) {
+    const target = await linkTarget(ops, path);
+    if (target === undefined) break;
+    path = target;
     stat = await ops.stat(path);
   }
   return stat;

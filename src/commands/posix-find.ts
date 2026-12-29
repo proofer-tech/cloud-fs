@@ -4,6 +4,7 @@
 
 import { createHash } from "node:crypto";
 
+import { linkTarget } from "../shell/fs.js";
 import { concat, Input } from "../shell/io.js";
 import { segmentRegExp } from "../shell/glob.js";
 import { UsageError, type Invocation } from "../shell/registry.js";
@@ -154,7 +155,7 @@ function timeField(iso: string, field: string): string {
   return values[field] ?? "";
 }
 
-async function format(call: Invocation, template: string, node: Node): Promise<string> {
+async function format(call: Invocation, state: State, template: string, node: Node): Promise<string> {
   const { label, stat, start } = node;
   const directive = /%(?:(%)|([-+ #0]*)(\d*)(?:\.(\d+))?([ACT][\s\S]|[fhpPsdmMyYltcak]))/g;
   let out = "";
@@ -179,7 +180,7 @@ async function format(call: Invocation, template: string, node: Node): Promise<s
     else if (key === "m") value = mode(stat).toString(8);
     else if (key === "M") value = permText(stat);
     else if (key === "y" || key === "Y") value = stat.kind === "dir" ? "d" : stat.kind === "symlink" ? "l" : "f";
-    else if (key === "l") value = stat.kind === "symlink" ? await readlink(call, node.path) : "";
+    else if (key === "l") value = (await shownLink(call, state, node)) ?? "";
     else if (key === "t" || key === "a") value = timeField(stat.mtime, "");
     else if (key === "c") value = timeField(stat.ctime, "");
     else value = timeField(key[0] === "C" ? stat.ctime : stat.mtime, key[1]!);
@@ -194,6 +195,20 @@ const readlink = (call: Invocation, path: CfsPath) =>
     if (!ops.readlink) throw new VfsError("ENOTSUP", inner);
     return `/${path.drive}${await ops.readlink(inner)}`;
   });
+
+/** 출력에 넣을 링크 대상. 읽지 못해도 항목은 보여야 하므로 undefined 로 돌린다. */
+async function shownLink(call: Invocation, state: State, { stat, path, label }: Node): Promise<string | undefined> {
+  if (stat.kind !== "symlink") return undefined;
+  try {
+    const target = await call.fs.at(path, linkTarget);
+    return target === undefined ? undefined : `/${path.drive}${target}`;
+  } catch (error) {
+    if (!isVfsError(error)) throw error;
+    call.report(error, label);
+    state.status ||= 1;
+    return undefined;
+  }
+}
 
 /** execdir 가 도는 폴더와 `{}` 자리에 넣는 이름. */
 function inDirectory(node: Node): { cwd?: CfsPath; name: string } {
@@ -281,7 +296,7 @@ async function parse(call: Invocation, argv: readonly string[], state: State, js
     noJson(predicate);
     acts = true;
     return async (node) => {
-      emit(sink, await format(call, template, node));
+      emit(sink, await format(call, state, template, node));
       return true;
     };
   };
@@ -291,7 +306,8 @@ async function parse(call: Invocation, argv: readonly string[], state: State, js
     acts = true;
     return async (node) => {
       const { stat } = node;
-      const link = stat.kind === "symlink" ? ` -> ${await readlink(call, node.path)}` : "";
+      const target = await shownLink(call, state, node);
+      const link = target === undefined ? "" : ` -> ${target}`;
       const columns = [
         String(inode(stat)).padStart(10),
         String(Math.ceil(stat.size / 1024)).padStart(6),
