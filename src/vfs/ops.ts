@@ -47,10 +47,10 @@ export interface RequiredOps {
   mkdir(path: string): Promise<Stat>;
   /** 같은 마운트 안에서만. 마운트 사이의 EXDEV 는 부르는 쪽이 판단한다. */
   rename(from: string, to: string, replace?: boolean): Promise<void>;
-  /** 휴지통으로 보낸다. */
-  unlink(path: string): Promise<void>;
+  /** 휴지통으로 보낸다. batch 는 폴더를 통째로 지울 때 함께 지우는 항목을 묶는 값이다. */
+  unlink(path: string, batch?: string): Promise<void>;
   /** 빈 폴더를 휴지통으로 보낸다. */
-  rmdir(path: string): Promise<void>;
+  rmdir(path: string, batch?: string): Promise<void>;
 }
 
 export interface SearchHit {
@@ -64,6 +64,16 @@ export interface TrashEntry {
   name: string;
   originalPath?: string;
   trashedAt?: string;
+  /** 폴더인지. 서비스가 알려 줄 때만 있다. */
+  folder?: boolean;
+}
+
+/** 복원 결과. */
+export interface Restored extends Stat {
+  /** 폴더와 함께 지웠는데 되돌리지 못한 항목. 상위 폴더가 먼저 온다. */
+  remaining?: (TrashEntry & { reason: string })[];
+  /** hide_private 라서 remaining 에서 뺀 항목이 있다. */
+  hiddenRemaining?: boolean;
 }
 
 export interface Version {
@@ -96,7 +106,7 @@ export interface OptionalOps {
   /** 네이티브 문서를 지정한 형식(md, docx, pdf, csv)으로 받는다. */
   export(path: string, format: string): Promise<Uint8Array>;
   trash_list(): Promise<TrashEntry[]>;
-  restore(id: string): Promise<Stat>;
+  restore(id: string): Promise<Restored>;
   versions(path: string): Promise<Version[]>;
   /** cursor 를 생략하면 지금 위치의 cursor 만 돌려준다. */
   changes(cursor?: string): Promise<{ changes: Change[]; cursor: string }>;

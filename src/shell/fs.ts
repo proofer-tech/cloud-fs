@@ -209,15 +209,15 @@ export class ShellFs {
     return this.mountKey(a) === this.mountKey(b);
   }
 
-  async unlink(path: CfsPath): Promise<void> {
+  async unlink(path: CfsPath, batch?: string): Promise<void> {
     this.assertInDrive(path, "EPERM");
-    await this.at(path, (ops, inner) => ops.unlink(inner));
+    await this.at(path, (ops, inner) => ops.unlink(inner, batch));
     this.byPath.delete(this.pathKey(path));
   }
 
-  async rmdir(path: CfsPath): Promise<void> {
+  async rmdir(path: CfsPath, batch?: string): Promise<void> {
     this.assertInDrive(path, "EPERM");
-    await this.at(path, (ops, inner) => ops.rmdir(inner));
+    await this.at(path, (ops, inner) => ops.rmdir(inner, batch));
   }
 
   /**

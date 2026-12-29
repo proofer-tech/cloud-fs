@@ -228,9 +228,17 @@ async function restore(call: Invocation, argv: string[]): Promise<number> {
   const stat = await call.fs.at(rootOf(path), (ops, inner) => op(ops, "restore", inner)(id));
   const original = match?.entry.originalPath;
   const restored = original === undefined ? undefined : formatPath(inDrive(path, original));
-  if (args.json) writeJson(call, { ...stat, ...(restored === undefined ? {} : { path: restored }) });
+  const remaining = stat.remaining?.map((e) => ({ ...e, originalPath: formatPath(inDrive(path, e.originalPath!)) }));
+  if (args.json) writeJson(call, { ...stat, ...(restored === undefined ? {} : { path: restored }), ...(remaining ? { remaining } : {}) });
   else call.stdout.write(`restored ${restored ?? stat.name}\n`);
-  return 0;
+  if (remaining?.length) {
+    call.stderr.write("cfs: these items were deleted with the folder and were not restored. Pass each id to cfs restore, folders first:\n");
+    for (const entry of remaining) call.stderr.write(`${trashLine(entry, entry.originalPath)}: ${entry.reason}\n`);
+  }
+  if (stat.hiddenRemaining) {
+    call.stderr.write(`cfs: some hidden items deleted with the folder were not restored; to see them, run in the posix shell: mount -o remount,show_private ${path.drive}:, then cfs trash ls ${path.drive}:\n`);
+  }
+  return remaining?.length || stat.hiddenRemaining ? 1 : 0;
 }
 
 // 검색, 추출, 내보내기, 링크

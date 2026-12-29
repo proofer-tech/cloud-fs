@@ -74,6 +74,7 @@ export interface RemoveHooks {
 /**
  * 폴더는 아래부터 하나씩 휴지통으로 보낸다. 남은 것이 있는 폴더는 지우지 않는다.
  * 바로가기는 따라 들어가지 않고 그 자체를 지운다. 전부 지웠으면 true.
+ * 폴더를 지우면 안의 항목에 같은 batch 를 붙여, 폴더를 복원할 때 함께 되돌릴 수 있게 한다.
  */
 export async function removeTree(
   call: Invocation,
@@ -81,19 +82,20 @@ export async function removeTree(
   stat: Stat,
   label: string,
   hooks: RemoveHooks,
+  batch: string | undefined = stat.kind === "dir" ? crypto.randomUUID() : undefined,
 ): Promise<boolean> {
   try {
     if (stat.kind === "dir") {
       let complete = true;
       for (const entry of await list(call, path)) {
         const inner = `${label.replace(/[/\\]$/, "")}${call.dialect === "posix" ? "/" : "\\"}${entry.name}`;
-        complete = (await removeTree(call, entry.path, entry.stat, inner, hooks)) && complete;
+        complete = (await removeTree(call, entry.path, entry.stat, inner, hooks, batch)) && complete;
       }
       if (!complete || (hooks.confirm && !hooks.confirm(label, stat))) return false;
-      await call.fs.rmdir(path);
+      await call.fs.rmdir(path, batch);
     } else {
       if (hooks.confirm && !hooks.confirm(label, stat)) return false;
-      await call.fs.unlink(path);
+      await call.fs.unlink(path, batch);
     }
   } catch (error) {
     hooks.report(error, label);

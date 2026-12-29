@@ -21,6 +21,7 @@ const { isVfsError } = await import('../src/vfs/errors.js');
 const { resolvePath } = await import('../src/vfs/path.js');
 const { createRegistry } = await import('../src/commands/index.js');
 const { exec } = await import('../src/shell/exec.js');
+const { hidePrivate } = await import('../src/vfs/private.js');
 
 const GRAPH = 'https://graph.microsoft.com/v1.0';
 
@@ -767,4 +768,66 @@ test('utimens 는 fileSystemInfo 만 바꾼다', async () => {
   await fs.utimens('/a', '2020-01-01T00:00:00Z');
   assert.equal((await fs.stat('/a')).mtime, '2020-01-01T00:00:00.000Z');
   assert.equal(graph.content('a'), 'x');
+});
+
+function removedTree() {
+  const graph = new FakeGraph();
+  const sub = graph.add('sub', null);
+  const early = graph.add('early.md', 'E', sub.id);
+  graph.add('a.md', 'A', sub.id);
+  const deep = graph.add('deep', null, sub.id);
+  const c = graph.add('c.md', 'C', deep.id);
+  const secret = graph.add('_secret', null, sub.id);
+  graph.add('s.md', 'S', secret.id);
+  const drive = adapter(graph);
+  const run = async (command: string, ops: Parameters<typeof staticMounts>[0][string] = drive) => {
+    const options = { mounts: staticMounts({ O: ops }), registry: createRegistry(), cwd: resolvePath('O:/') };
+    const result = await exec(command, options, 'posix');
+    return { ...result, out: text(result.stdout) };
+  };
+  /** 지정한 항목의 복원만 실패하는 드라이브. 휴지통 기록은 같이 쓴다. */
+  const breakRestore = (id: string) => {
+    const failing: typeof fetch = async (input, init) =>
+      String(input).endsWith(`/items/${id}/restore`) ? fail(423, 'resourceLocked') : graph.fetch(input, init);
+    return adapter(Object.assign(Object.create(graph), { fetch: failing }), undefined, (drive as any).log);
+  };
+  return { graph, sub, early, deep, c, secret, drive, run, breakRestore };
+}
+
+test('rm -r 한 폴더를 복원하면 안의 항목도 돌아오고, 먼저 따로 지운 것은 남는다', async () => {
+  const { graph, sub, early, deep, secret, run } = removedTree();
+  assert.equal((await run('rm O:/sub/early.md; rm -r O:/sub')).exitCode, 0);
+  const result = await run('cfs restore O:/sub');
+  assert.deepEqual([result.out, result.stderr, result.exitCode], ['restored O:/sub\n', '', 0]);
+  assert.deepEqual(graph.names(sub.id), ['_secret', 'a.md', 'deep']);
+  assert.deepEqual(graph.names(deep.id), ['c.md']);
+  assert.deepEqual(graph.names(secret.id), ['s.md']);
+  assert.equal(early.deleted, true);
+  assert.equal((await run('cfs trash ls O:')).out.split('\n').filter(Boolean).length, 1);
+});
+
+test('함께 지운 항목을 되돌리지 못하면 남은 것과 id 를 알리고, 그 id 로 마저 복원한다', async () => {
+  const { graph, deep, c, run, breakRestore, drive } = removedTree();
+  await run('rm -r O:/sub');
+  const broken = breakRestore(deep.id);
+  const result = await run('cfs restore O:/sub', broken);
+  assert.equal(result.out, 'restored O:/sub\n');
+  assert.equal(result.exitCode, 1);
+  assert.match(result.stderr, new RegExp(`${deep.id} .* O:/sub/deep: Graph 423: resourceLocked\n${c.id} .* O:/sub/deep/c.md: its parent folder was not restored`));
+  assert.ok(graph.names('d1-root').includes('sub'));
+
+  const rest = await run(`cfs restore ${deep.id}`, drive);
+  assert.deepEqual([rest.stderr, rest.exitCode], ['', 0]);
+  assert.deepEqual(graph.names(deep.id), ['c.md']);
+});
+
+test('hide_private 에서는 남은 숨긴 항목의 이름을 밝히지 않는다', async () => {
+  const { secret, run, breakRestore } = removedTree();
+  await run('rm -r O:/sub');
+  const result = await run('cfs restore O:/sub --json', hidePrivate(breakRestore(secret.id), 'O'));
+  assert.equal(result.exitCode, 1);
+  assert.match(result.stderr, /some hidden items/);
+  assert.doesNotMatch(result.out + result.stderr, /_secret|s\.md/);
+  assert.deepEqual(JSON.parse(result.out).remaining, []);
+  assert.doesNotMatch((await run('cfs trash ls O:', hidePrivate(breakRestore(secret.id), 'O'))).out, /_secret|s\.md/);
 });

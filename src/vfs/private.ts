@@ -3,7 +3,7 @@
 
 import { isVfsError, VfsError } from "./errors.js";
 import { nfc } from "./names.js";
-import type { FileSystemOps, Stat } from "./ops.js";
+import type { FileSystemOps, Restored, Stat, TrashEntry } from "./ops.js";
 
 export const ONTOLOGY = "_context-protocol";
 
@@ -54,6 +54,8 @@ async function explainNotEmpty(ops: FileSystemOps, path: string, drive: string, 
   });
 }
 
+const hiddenTrash = (e: TrashEntry) => hiddenBelow("/", e.originalPath ?? e.name, e.folder ? ({ kind: "dir" } as Stat) : undefined);
+
 export function hidePrivate(ops: FileSystemOps, drive: string): FileSystemOps {
   return new Proxy(ops, {
     get(target, name) {
@@ -73,8 +75,7 @@ export function hidePrivate(ops: FileSystemOps, drive: string): FileSystemOps {
           return hits.filter((hit) => !hiddenBelow(String(args[0]), hit.path, hit.stat));
         }
         if (name === "trash_list") {
-          const entries = (await call(...args)) as { name: string; originalPath?: string }[];
-          return entries.filter((e) => !hiddenBelow("/", e.originalPath ?? e.name));
+          return ((await call(...args)) as TrashEntry[]).filter((e) => !hiddenTrash(e));
         }
         if (name === "changes") {
           const found = (await call(...args)) as { changes: { path?: string }[] };
@@ -84,6 +85,11 @@ export function hidePrivate(ops: FileSystemOps, drive: string): FileSystemOps {
           // id 로 바로 부르면 경로 검사를 지나치므로 휴지통 목록에서 원래 자리를 본다.
           const entry = (await target.trash_list?.())?.find((e) => e.id === args[0]);
           if (entry) guard(entry.originalPath ?? entry.name);
+          const restored = (await call(...args)) as Restored;
+          const left = restored.remaining;
+          if (!left) return restored;
+          const remaining = left.filter((e) => !hiddenTrash(e));
+          return { ...restored, remaining, ...(remaining.length < left.length ? { hiddenRemaining: true } : {}) };
         }
         return call(...args);
       };

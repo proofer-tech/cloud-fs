@@ -12,6 +12,9 @@ export interface TrashRecord {
   /** 드라이브 루트부터의 경로(`/a/b.txt`). */
   drivePath: string;
   trashedAt: string;
+  folder?: boolean;
+  /** 폴더를 통째로 지울 때 함께 지운 항목끼리 같다. */
+  batch?: string;
 }
 
 /** 회사용 휴지통의 보관 기간. 개인 계정은 더 짧아서, 먼저 비워진 것은 복원할 때 ENOENT 가 된다. */

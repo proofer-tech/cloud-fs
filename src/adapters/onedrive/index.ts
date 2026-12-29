@@ -3,13 +3,14 @@
 
 import { extract, extractKind } from "../../extract/extract.js";
 import type { MountRoot } from "../../store/mounts.js";
-import type { TrashStore } from "../../store/trash.js";
+import type { TrashRecord, TrashStore } from "../../store/trash.js";
 import { VfsError, type Errno } from "../../vfs/errors.js";
 import { checkNewName, copyName, nfc } from "../../vfs/names.js";
 import type {
   OptionalOps,
   Quota,
   RequiredOps,
+  Restored,
   SearchHit,
   ServiceOps,
   Stat,
@@ -62,6 +63,14 @@ function drivePath(item: DriveItem): string {
   if (parent === undefined) return "";
   return `${decoded(parent.slice(parent.indexOf("root:") + 5))}/${item.name}`;
 }
+
+const trashEntry = (r: TrashRecord, root: string): TrashEntry => ({
+  id: r.id,
+  name: r.name,
+  originalPath: r.drivePath.slice(root.length),
+  trashedAt: r.trashedAt,
+  ...(r.folder ? { folder: true } : {}),
+});
 
 const inside = (path: string, root: string) => fold(path).startsWith(`${fold(root)}/`);
 
@@ -227,24 +236,24 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
     });
   }
 
-  unlink(path: string): Promise<void> {
+  unlink(path: string, batch?: string): Promise<void> {
     return this.guard(path, async () => {
       if (split(path).length === 0) throw new VfsError("EISDIR", path);
       const { found } = await this.place(path);
       if (!found) throw new VfsError("ENOENT", path);
       if (found.folder) throw new VfsError("EISDIR", path);
-      await this.trash(found);
+      await this.trash(found, batch);
     });
   }
 
-  rmdir(path: string): Promise<void> {
+  rmdir(path: string, batch?: string): Promise<void> {
     return this.guard(path, async () => {
       if (split(path).length === 0) throw new VfsError("EPERM", path);
       const { found } = await this.place(path);
       if (!found) throw new VfsError("ENOENT", path);
       if (!found.folder) throw new VfsError("ENOTDIR", path);
       if ((await this.graph.children(this.driveId, found.id)).length > 0) throw new VfsError("ENOTEMPTY", path);
-      await this.trash(found);
+      await this.trash(found, batch);
     });
   }
 
@@ -337,17 +346,12 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
   trash_list(): Promise<TrashEntry[]> {
     return this.guard("/", async () => {
       const { root, records } = await this.records();
-      return records.reverse().map((r) => ({
-        id: r.id,
-        name: r.name,
-        originalPath: r.drivePath.slice(root.length),
-        trashedAt: r.trashedAt,
-      }));
+      return records.reverse().map((r) => trashEntry(r, root));
     });
   }
 
-  /** Graph 의 restore 는 개인 원드라이브만 된다. */
-  restore(id: string): Promise<Stat> {
+  /** Graph 의 restore 는 개인 원드라이브만 된다. 폴더를 주면 함께 지운 안의 항목도 되돌린다. */
+  restore(id: string): Promise<Restored> {
     return this.guard(id, async () => {
       const { root, records } = await this.records();
       const record = records.find((r) => r.id === id);
@@ -366,20 +370,52 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
         throw new VfsError("ENOENT", path, { detail: "the parent folder has moved out of this mount" });
       }
       if (await this.graph.child(this.driveId, parent.id, record.name, path)) throw new VfsError("EEXIST", path);
-      try {
-        // 이름을 함께 보낸다. 덮어쓰며 비켜 둔 항목은 지금 이름이 원래 이름과 다르다.
-        await this.graph.json("POST", `${itemPath(this.driveId, id)}/restore`, {
-          parentReference: { id: parent.id },
-          name: record.name,
-        });
-      } catch (error) {
-        // 휴지통에서 이미 비워졌다.
-        if (error instanceof GraphError && error.status === 404) await this.log.remove(this.driveId, id);
-        throw error;
-      }
-      await this.log.remove(this.driveId, id);
-      return this.toStat(await this.graph.get<DriveItem>(itemPath(this.driveId, id)));
+      await this.undelete(record, parent.id);
+      const remaining = await this.restoreInside(record, records, root);
+      const stat = this.toStat(await this.graph.get<DriveItem>(itemPath(this.driveId, id)));
+      return remaining.length > 0 ? { ...stat, remaining } : stat;
     });
+  }
+
+  private async undelete(record: TrashRecord, parentId: string): Promise<void> {
+    try {
+      // 이름을 함께 보낸다. 덮어쓰며 비켜 둔 항목은 지금 이름이 원래 이름과 다르다.
+      await this.graph.json("POST", `${itemPath(this.driveId, record.id)}/restore`, {
+        parentReference: { id: parentId },
+        name: record.name,
+      });
+    } catch (error) {
+      // 휴지통에서 이미 비워졌다.
+      if (error instanceof GraphError && error.status === 404) await this.log.remove(this.driveId, record.id);
+      throw error;
+    }
+    await this.log.remove(this.driveId, record.id);
+  }
+
+  /**
+   * Graph 는 폴더를 되돌려도 따로 지운 안의 항목은 휴지통에 둔다. 같은 batch 로 지운 것만 위에서부터
+   * 되돌린다. 그 전에 따로 지운 것은 건드리지 않는다. 하나가 안 되면 그 아래까지 남긴 것으로 알린다.
+   */
+  private async restoreInside(top: TrashRecord, records: TrashRecord[], root: string) {
+    const remaining: NonNullable<Restored["remaining"]> = [];
+    if (!top.batch) return remaining;
+    const queue: { id: string; reason?: string }[] = [{ id: top.id }];
+    for (const folder of queue) {
+      for (const record of records) {
+        if (record.batch !== top.batch || idKey(record.parentId) !== idKey(folder.id)) continue;
+        let { reason } = folder;
+        if (reason === undefined) {
+          try {
+            await this.undelete(record, folder.id);
+          } catch (error) {
+            reason = (error as Error).message;
+          }
+        }
+        if (reason !== undefined) remaining.push({ ...trashEntry(record, root), reason });
+        queue.push({ id: record.id, reason: reason === undefined ? undefined : "its parent folder was not restored" });
+      }
+    }
+    return remaining;
   }
 
   quota(): Promise<Quota> {
@@ -471,13 +507,15 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
    * 원드라이브와 SharePoint 의 DELETE 는 휴지통으로 보낸다. 기록을 먼저 남겨서, 기록하지 못하면
    * 지우지도 않는다. item 은 지우기 전의 이름과 자리를 담고 있어야 한다.
    */
-  private async trash(item: DriveItem): Promise<void> {
+  private async trash(item: DriveItem, batch?: string): Promise<void> {
     await this.log.add(this.driveId, {
       id: item.id,
       name: item.name,
       parentId: item.parentReference?.id ?? this.rootId,
       drivePath: drivePath(item),
       trashedAt: new Date().toISOString(),
+      ...(item.folder ? { folder: true } : {}),
+      ...(batch ? { batch } : {}),
     });
     try {
       await this.graph.send(itemPath(this.driveId, item.id), { method: "DELETE" });
