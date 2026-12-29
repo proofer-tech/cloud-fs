@@ -32,8 +32,9 @@ export class VercelBlobStore implements BlobStore {
       });
     } catch (error) {
       if (error instanceof BlobPreconditionFailedError) throw new PreconditionFailed(path);
-      // "이미 있다"는 전용 에러 타입이 없어서, 실제로 있는지 보고 판정한다.
-      if (ifMatch === null && (await this.get(path))) throw new PreconditionFailed(path);
+      // "이미 있다"와 "ifMatch 를 줬는데 블롭이 없다"는 전용 에러 타입이 없어서, 실제로 있는지 보고 판정한다.
+      const exists = (await this.get(path)) !== null;
+      if (exists === (ifMatch === null)) throw new PreconditionFailed(path);
       throw error;
     }
   }

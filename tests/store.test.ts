@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { BlobPreconditionFailedError } from '@vercel/blob';
+import { BlobError, BlobPreconditionFailedError } from '@vercel/blob';
 
 process.env.TOKEN_SECRET = 'test-secret-test-secret-test-secret';
 
@@ -58,6 +58,12 @@ test('the Vercel store reads uncached and writes with ifMatch', async () => {
   await assert.rejects(store.put('p', '{}', null), PreconditionFailed);
   exists = false;
   await assert.rejects(store.put('p', '{}', null), /already exists/);
+  // The real store answers ifMatch on a missing blob with a plain BlobError.
+  failure = new BlobError('The specified key does not exist.');
+  await assert.rejects(store.put('p', '{}', '"e1"'), PreconditionFailed);
+  exists = true;
+  failure = new BlobError('Unknown error');
+  await assert.rejects(store.put('p', '{}', '"e1"'), /Unknown error/);
 });
 
 // ---------- mounts ----------
