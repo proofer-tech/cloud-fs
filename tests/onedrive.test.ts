@@ -732,6 +732,36 @@ test('search 는 id 의 대소문자가 응답마다 달라도 찾는다', async
   assert.deepEqual((await fs.search('/', 'CONTEXT')).map((h) => h.path).sort(), ['/CONTEXT.md', '/sub/CONTEXT-2.md']);
 });
 
+// 배포본의 개인 원드라이브에서 본 모양이다. 드라이브 루트 바로 아래의 항목만 부모 id 가 root 의 id 와 다르다.
+for (const [how, alias] of [['다른 id 로도 받을 수 있을 때', true], ['다른 id 로는 받을 수 없을 때', false], ['부모 id 가 없을 때', undefined]] as const) {
+  test(`search 는 루트 바로 아래의 항목도 찾는다: ${how}`, async () => {
+    const graph = new FakeGraph();
+    const dir = graph.add('memory', null);
+    graph.add('memory.md', '', dir.id);
+    graph.add('memory-top.md', '');
+    const other = graph.add('other', null);
+    graph.add('memory-other.md', '', other.id);
+    const http: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/items/ROOT-ALIAS')) return alias ? graph.fetch(url.replace('ROOT-ALIAS', 'd1-root'), init) : json({ error: { code: 'itemNotFound' } }, 404);
+      const res = await graph.fetch(input, init);
+      if (!url.includes('/search(')) return res;
+      const body: any = await res.json();
+      for (const { parentReference: at } of body.value) {
+        at.driveId = at.driveId.toUpperCase();
+        if (at.id === 'd1-root') at.id = alias === undefined ? undefined : 'ROOT-ALIAS';
+      }
+      return json(body);
+    };
+    const root = { driveId: 'd1', folderId: 'd1-root', name: 'OneDrive' };
+    const fs = new OneDriveAdapter({ root, accessToken: async () => 'at', trash: new TrashStore(new MemoryBlobStore()), fetch: http });
+    const found = async (path: string) => (await fs.search(path, 'memory')).map((h) => h.path).sort();
+    assert.deepEqual(await found('/'), ['/memory', '/memory-top.md', '/memory/memory.md', '/other/memory-other.md']);
+    // 하위 폴더에서 찾을 때 루트의 항목이 섞이지 않는다.
+    assert.deepEqual(await found('/memory'), ['/memory/memory.md']);
+  });
+}
+
 test('quota, url, export, text', async () => {
   const graph = new FakeGraph();
   const file = graph.add('a.txt', 'A');

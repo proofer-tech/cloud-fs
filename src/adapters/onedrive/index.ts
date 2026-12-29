@@ -339,7 +339,7 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
       // 다른 드라이브의 공유 항목이 섞여 온다.
       const mine = found.filter((i) => idKey(i.parentReference?.driveId ?? this.driveId) === idKey(this.driveId));
       const base = split(root).map(nfc);
-      return (await this.locate(mine, dir.id)).map(({ item, parts }) => ({
+      return (await this.locate(mine, dir)).map(({ item, parts }) => ({
         path: join([...base, ...parts]),
         stat: this.toStat(item),
       }));
@@ -560,33 +560,52 @@ export class OneDriveAdapter implements RequiredOps, Pick<OptionalOps, Implement
     }
   }
 
-  /** 검색 결과에는 경로가 없어서 부모를 거슬러 올라가 만든다. rootId 에 닿지 않는 것은 버린다. */
-  private async locate(items: DriveItem[], rootId: string): Promise<{ item: DriveItem; parts: string[] }[]> {
-    const top = idKey(rootId);
-    const folders = new Map<string, DriveItem | undefined>();
-    let next = items;
-    while (next.length > 0) {
-      const ids = [...new Set(next.flatMap((i) => i.parentReference?.id ?? []))].filter(
-        (id) => idKey(id) !== top && !folders.has(idKey(id)),
-      );
-      next = [];
+  /**
+   * 검색 결과에는 경로가 없어서 부모를 거슬러 올라가 만든다. top 에 닿지 않는 것은 버린다.
+   * 개인 원드라이브의 검색 결과는 드라이브 루트를 root 의 id 와 다른 id 로 가리킨다. 그래서 부모 id 만 비교하지 않고
+   * 그 id 로 받은 폴더도 top 인지 보고, 그래도 부모를 찾지 못한 항목은 직접 다시 받아 부모를 확인한다.
+   */
+  private async locate(items: DriveItem[], top: DriveItem): Promise<{ item: DriveItem; parts: string[] }[]> {
+    const topKey = idKey(top.id);
+    const topIsRoot = top.parentReference?.id === undefined;
+    const isTop = (folder: DriveItem) =>
+      idKey(folder.id) === topKey || (topIsRoot && folder.parentReference?.id === undefined);
+    const folders = new Map<string, DriveItem | undefined>([[topKey, top]]);
+    const parentOf = (item: DriveItem) => {
+      const id = item.parentReference?.id;
+      return id === undefined ? undefined : folders.get(idKey(id));
+    };
+    const fetchAll = async (ids: string[]) => {
+      const got: (DriveItem | undefined)[] = [];
       for (let i = 0; i < ids.length; i += PARENT_BATCH) {
-        const batch = ids.slice(i, i + PARENT_BATCH);
-        const got = await Promise.all(batch.map((id) => this.visible(id)));
-        batch.forEach((id, n) => folders.set(idKey(id), got[n]));
-        next.push(...got.filter((f) => f !== undefined));
+        got.push(...(await Promise.all(ids.slice(i, i + PARENT_BATCH).map((id) => this.visible(id)))));
       }
-    }
+      return got;
+    };
+    const climb = async (from: DriveItem[]) => {
+      let next = from;
+      while (next.length > 0) {
+        const ids = new Map(next.flatMap((i) => (i.parentReference?.id ? [[idKey(i.parentReference.id), i.parentReference.id]] : [])));
+        for (const key of folders.keys()) ids.delete(key);
+        const got = await fetchAll([...ids.values()]);
+        [...ids.keys()].forEach((key, n) => folders.set(key, got[n]));
+        next = got.filter((f) => f !== undefined && !isTop(f)) as DriveItem[];
+      }
+    };
+    await climb(items);
+    const lost = items.filter((item) => !parentOf(item));
+    const again = await fetchAll(lost.map((i) => i.id));
+    const fresh = new Map(lost.map((item, n) => [item, again[n]]));
+    await climb(again.filter((i) => i !== undefined));
+
     return items.flatMap((item) => {
-      const parts: string[] = [];
-      let at: DriveItem | undefined = item;
-      while (at) {
-        parts.unshift(at.name);
-        const parent: string | undefined = at.parentReference?.id;
-        if (parent !== undefined && idKey(parent) === top) return [{ item, parts }];
-        at = parent === undefined ? undefined : folders.get(idKey(parent));
+      const parts = [item.name];
+      let parent = parentOf(fresh.get(item) ?? item);
+      while (parent && !isTop(parent)) {
+        parts.unshift(parent.name);
+        parent = parentOf(parent);
       }
-      return [];
+      return parent ? [{ item, parts }] : [];
     });
   }
 
