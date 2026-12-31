@@ -1,13 +1,32 @@
-// Public pages for people: the landing page and the terms and privacy pages.
-// The terms texts live in quiry (workspace proofer, site cloud-fs) and are embedded, so a new
-// version published there shows here without a deploy. The same quiry script adds the inquiry widget.
+// Public pages for people: the landing page and, when the operator sets them up, the terms and
+// privacy pages. Whoever runs the server is named by environment variables, never by this file.
+// The terms texts live in quiry and are embedded, so a new version published there shows here
+// without a deploy. The same quiry script adds the inquiry widget.
 
-const QUIRY_WORKSPACE = 'proofer';
-const QUIRY_SITE = 'cloud-fs';
-export const TERMS_ITEM = '2a5dd58e-8a42-4177-b6f0-4d2dce657bd4';
-export const PRIVACY_ITEM = '951ae002-4c58-48a4-8309-d1be9eaa0476';
+const env = (name: string) => process.env[name]?.trim() || undefined;
 
-const termUrl = (item: string) => `https://term.quiry.me/${QUIRY_WORKSPACE}/${item}`;
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]!);
+}
+
+/** A terms text in quiry. Undefined when the operator has not set it. */
+function term(itemVariable: string): { item: string; url: string } | undefined {
+  const workspace = env('QUIRY_WORKSPACE');
+  const item = env(itemVariable);
+  if (!workspace || !item) return undefined;
+  return { item: escapeHtml(item), url: `https://term.quiry.me/${encodeURIComponent(workspace)}/${encodeURIComponent(item)}` };
+}
+
+const terms = () => term('QUIRY_TERMS_ITEM');
+const privacy = () => term('QUIRY_PRIVACY_ITEM');
+
+function quiryScript(): string {
+  const workspace = env('QUIRY_WORKSPACE');
+  if (!workspace) return '';
+  const site = env('QUIRY_SITE');
+  const modules = site ? 'chat,term' : 'term';
+  return `<script src="https://quiry.me/core.js" data-workspace="${escapeHtml(workspace)}" data-modules="${modules}"${site ? ` data-widget="${escapeHtml(site)}"` : ''} async></script>`;
+}
 
 const css = `
 :root{--fg:#0b1020;--muted:#5b6172;--line:#e6e8ee;--bg:#fff;--soft:#f6f7fa;--accent:#2f5bea}
@@ -42,6 +61,10 @@ footer a{color:var(--muted);margin-right:16px}
 `;
 
 function layout(title: string, body: string): string {
+  const links = [terms() && '<a href="/terms">이용약관</a>', privacy() && '<a href="/privacy">개인정보 처리방침</a>'].filter(Boolean).join('');
+  const operator = env('OPERATOR_INFO');
+  const contact = env('QUIRY_WORKSPACE') && env('QUIRY_SITE') ? '문의는 오른쪽 아래 문의 버튼으로 남겨 주세요.' : '';
+  const about = [operator && escapeHtml(operator), contact].filter(Boolean).join('<br>');
   return `<!DOCTYPE html>
 <html lang="ko">
 <head>
@@ -52,15 +75,16 @@ function layout(title: string, body: string): string {
 <style>${css}</style>
 </head>
 <body>
-<header><div class="wrap"><a class="logo" href="/">cloud-fs</a><nav><a href="/#connect">연결하기</a><a href="/terms">이용약관</a><a href="/privacy">개인정보 처리방침</a></nav></div></header>
+<header><div class="wrap"><a class="logo" href="/">cloud-fs</a><nav><a href="/#connect">연결하기</a>${links}</nav></div></header>
 <main class="wrap">
 ${body}
 </main>
 <footer><div class="wrap">
-<p><a href="/terms">이용약관</a><a href="/privacy">개인정보 처리방침</a></p>
-<p>프루퍼 주식회사 · 대표 임한솔 · 사업자등록번호 337-81-03650 · 서울특별시 강남구 강남대로112길 47, 2층 421A<br>문의는 오른쪽 아래 문의 버튼으로 남겨 주세요.</p>
+${links ? `<p>${links}</p>` : ''}
+${about ? `<p>${about}</p>` : ''}
+<p><a href="https://github.com/proofer-tech/cloud-fs">cloud-fs</a> 는 Apache-2.0 오픈소스입니다.</p>
 </div></footer>
-<script src="https://quiry.me/core.js" data-workspace="${QUIRY_WORKSPACE}" data-modules="chat,term" data-widget="${QUIRY_SITE}" async></script>
+${quiryScript()}
 </body>
 </html>`;
 }
@@ -98,26 +122,28 @@ export function landingPage(origin: string): string {
 <li>공유 설정과 권한은 바꾸지 않습니다.</li>
 <li>같은 파일을 동시에 고치면 덮어쓰지 않고 "이름 (1)" 같은 복사본으로 남긴 뒤 알립니다.</li>
 <li>파일 내용은 명령을 처리하는 동안만 서버를 거쳐 가고 따로 저장하지 않습니다. 드라이브 접근 토큰은 암호화해 보관합니다.</li>
-<li>Google 사용자 데이터는 <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API 서비스 사용자 데이터 정책</a>의 제한적 사용 요건을 따릅니다. 자세한 내용은 <a href="/privacy">개인정보 처리방침</a>에 있습니다.</li>
+<li>Google 사용자 데이터는 <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API 서비스 사용자 데이터 정책</a>의 제한적 사용 요건을 따릅니다.${privacy() ? ' 자세한 내용은 <a href="/privacy">개인정보 처리방침</a>에 있습니다.' : ''}</li>
 </ul>
 </section>
 `,
   );
 }
 
-function termPage(title: string, item: string): string {
+function termPage(title: string, text: { item: string; url: string } | undefined): string | undefined {
+  if (!text) return undefined;
   return layout(
     `${title} - cloud-fs`,
     `
 <div class="doc">
 <h1>${title}</h1>
-<p class="note">전문은 아래에 있습니다. 보이지 않으면 <a href="${termUrl(item)}">${termUrl(item)}</a> 에서 볼 수 있습니다.</p>
-<div data-quiry-term="${item}" data-mode="embed"></div>
-<noscript><p><a href="${termUrl(item)}">${title} 전문 보기</a></p></noscript>
+<p class="note">전문은 아래에 있습니다. 보이지 않으면 <a href="${text.url}">${text.url}</a> 에서 볼 수 있습니다.</p>
+<div data-quiry-term="${text.item}" data-mode="embed"></div>
+<noscript><p><a href="${text.url}">${title} 전문 보기</a></p></noscript>
 </div>
 `,
   );
 }
 
-export const termsPage = () => termPage('이용약관', TERMS_ITEM);
-export const privacyPage = () => termPage('개인정보 처리방침', PRIVACY_ITEM);
+/** Undefined when the operator has not set the text; the route answers 404. */
+export const termsPage = () => termPage('이용약관', terms());
+export const privacyPage = () => termPage('개인정보 처리방침', privacy());

@@ -3,6 +3,11 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/proofer-tech/cloud-fs.git"
+  },
   "description": "Remote MCP server that exposes cloud drives through a filesystem interface",
   "scripts": {
     "typecheck": "tsc --noEmit",

@@ -53,8 +53,9 @@ app.get('/', (c) => {
   return c.html(landingPage(new URL(c.req.url).origin));
 });
 app.get('/status', status);
-app.get('/terms', (c) => c.html(termsPage()));
-app.get('/privacy', (c) => c.html(privacyPage()));
+const page = (c: Context, html: string | undefined) => (html === undefined ? c.notFound() : c.html(html));
+app.get('/terms', (c) => page(c, termsPage()));
+app.get('/privacy', (c) => page(c, privacyPage()));
 
 // Discovery (RFC 9728 and RFC 8414), served at the root and the path-suffixed forms.
 app.get('/.well-known/oauth-protected-resource', (c) => c.json(protectedResourceMetadata(c)));
