@@ -124,7 +124,7 @@ export function protectedResourceMetadata(c: Context) {
     authorization_servers: [baseUrl(c)],
     scopes_supported: ['cfs'],
     bearer_methods_supported: ['header'],
-    resource_name: 'cloud file-system (cloud-fs)',
+    resource_name: 'cloud-fs',
   };
 }
 

@@ -14,6 +14,7 @@ import { SessionBusy, type SessionState } from "../store/sessions.js";
 import { PERSONAL_WORKSPACE } from "../store/teams.js";
 import { isVfsError } from "../vfs/errors.js";
 import { formatPath, resolvePath, VIRTUAL_ROOT, type CfsPath } from "../vfs/path.js";
+import { INTRO } from "./intro.js";
 
 const registry = createRegistry();
 
@@ -147,17 +148,20 @@ const single = (op: string, description: string, writes = false): FsTool => ({
   call: (a) => ({ op, operands: [a.path] }),
 });
 
+/** 도구 검색에 걸리게 자주 쓰는 도구에만 붙인다. 긴 검색어 목록은 `exec` 에 있다. */
+const DRIVES = "Google Drive / OneDrive (구글드라이브, 원드라이브)";
+
 const FS_TOOLS: Record<string, FsTool> = {
   fs_stat: single("stat", "Kind, size, times, version, hash and web link of one item."),
-  fs_readdir: single("readdir", "Children of a folder with their stat."),
+  fs_readdir: single("readdir", `List a ${DRIVES} folder: its children with their stat.`),
   fs_read: {
-    description: "Read bytes of a file. Returns the file version to pass to fs_write as if_version.",
+    description: `Read bytes of a ${DRIVES} file. Returns the file version to pass to fs_write as if_version.`,
     input: { path: PATH, offset: z.number().int().min(0).optional(), length: z.number().int().min(0).optional() },
     bytes: true,
     call: (a) => ({ op: "read", options: { offset: a.offset, length: a.length }, operands: [a.path] }),
   },
   fs_write: {
-    description: "Write a whole file. If if_version differs from the current version the original stays and a `name (1)` copy is written.",
+    description: `Write a whole ${DRIVES} file. If if_version differs from the current version the original stays and a \`name (1)\` copy is written.`,
     input: { path: PATH, ...CONTENT, if_version: z.string().optional() },
     writes: true,
     call: (a) => ({ op: "write", options: { "if-version": a.if_version }, operands: [a.path], stdin: content(a) }),
@@ -192,7 +196,7 @@ const FS_TOOLS: Record<string, FsTool> = {
     call: (a) => ({ op: "utimens", operands: [a.path, a.mtime] }),
   },
   fs_search: {
-    description: "Full-text search by the drive service.",
+    description: `Full-text search of ${DRIVES} files by the drive service.`,
     input: { text: z.string(), path: PATH.optional() },
     call: (a) => ({ op: "search", options: { json: true }, operands: [a.text, a.path] }),
   },
@@ -367,6 +371,7 @@ export function registerTools(server: McpServer, services: Services, caller: Cal
     "exec",
     {
       description:
+        `${INTRO} ` +
         "Run a command line against the mounted drives, like a shell (ls, cp, grep, dir, Get-ChildItem, cfs ...). The session keeps the current directory and workspace. " +
         `A command stops after ${EXEC_SECONDS}s (exit code 124) and keeps what it already changed. ` +
         "If the call itself times out or the connection drops, the server may still have run it: check the result before running it again.",

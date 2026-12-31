@@ -8,6 +8,7 @@ process.env.PUBLIC_BASE_URL = 'https://cfs.example';
 process.env.ALLOWED_EMAILS = 'me@proofer.tech';
 
 const { handleMcp } = await import('../src/mcp/handler.js');
+const { INTRO } = await import('../src/mcp/intro.js');
 const { buildServer } = await import('../src/mcp/server.js');
 const { createServices } = await import('../src/server/services.js');
 const { seal, nowSec } = await import('../src/server/crypto.js');
@@ -266,7 +267,7 @@ const NOTICE = 'G: is a context-protocol workspace. Read G:/CONTEXT.md first; us
 
 test('ws_access: cloud-fs 인 마운트가 있으면 instructions 와 mount 출력에 안내가 나온다', async () => {
   const s = await setup('---\nws_access: cloud-fs\nws_access_source: "gdrive:r"\n---\n# 본문\n');
-  assert.equal(s.hello.instructions, `context-protocol workspaces: G:\n${NOTICE}`);
+  assert.equal(s.hello.instructions, `${INTRO}\ncontext-protocol workspaces: G:\n${NOTICE}`);
   // initialize 때 판정한 결과를 세션이 기억해 다시 읽지 않는다.
   let reads = 0;
   const read = s.store.read.bind(s.store);
@@ -276,10 +277,10 @@ test('ws_access: cloud-fs 인 마운트가 있으면 instructions 와 mount 출�
   assert.equal((await s.sh('mount --json')).stdout.includes('context-protocol'), false);
 });
 
-test('워크스페이스가 아니면 instructions 가 없고 mount 출력도 그대로다', async () => {
+test('워크스페이스가 아니면 instructions 에 소개만 있고 mount 출력도 그대로다', async () => {
   for (const context of [undefined, '---\nws_backend: gdrive\n---\n', '---\nws_access: cloud-fs\nws_access_source: gdrive:other\n---\n']) {
     const s = await setup(context);
-    assert.equal('instructions' in s.hello, false, context);
+    assert.equal(s.hello.instructions, INTRO, context);
     assert.match((await s.sh('mount')).stdout, /^gdrive:r on G: [^\n]*\n$/, context);
   }
 });
@@ -291,7 +292,26 @@ test('CONTEXT.md 를 읽지 못해도 initialize 와 mount 는 되고, 읽히면
   s.store.read = async () => {
     throw new Error('service is down');
   };
-  assert.equal('instructions' in (await s.initialize()), false);
+  assert.equal((await s.initialize()).instructions, INTRO);
   s.store.read = read;
   assert.match((await s.initialize()).instructions, /Read G:\/CONTEXT\.md first/);
+});
+
+test('이름은 cloud-fs 이고, 드라이브를 부르는 말로 도구를 찾을 수 있다', async () => {
+  const s = await setup();
+  assert.equal(s.hello.serverInfo.name, 'cloud-fs');
+  assert.equal(s.hello.serverInfo.title, 'cloud-fs');
+  assert.equal(s.hello.serverInfo.description, INTRO);
+
+  const { tools } = (await s.rpc('tools/list', {})) as { tools: { name: string; description: string }[] };
+  const describe = (name: string) => tools.find((t) => t.name === name)!.description;
+  for (const word of [
+    '구글드라이브', '구글 드라이브', 'Google Drive', '원드라이브', 'OneDrive', ' 드라이브,', ' drive,', '파일시스템', 'file system',
+    '탐색기', 'Explorer', '파인더', 'Finder', '공유 드라이브', 'shared drive', 'SharePoint', '파일,', '폴더', 'files', 'folders',
+  ]) {
+    assert.ok(describe('exec').includes(word), word);
+  }
+  for (const name of ['fs_read', 'fs_write', 'fs_readdir', 'fs_search']) {
+    assert.ok(describe(name).includes('Google Drive / OneDrive (구글드라이브, 원드라이브)'), name);
+  }
 });
