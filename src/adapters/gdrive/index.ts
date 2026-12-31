@@ -1,5 +1,5 @@
 // 구글 드라이브 어댑터. `어댑터/구글드라이브.md` 구현표를 따른다. 마운트 하나에 인스턴스 하나이고
-// 요청마다 새로 만든다. 경로 캐시는 인스턴스 안 메모리에만 있다.
+// 요청마다 새로 만든다. 경로 캐시는 인스턴스 안에 두고, 폴더만 FolderCache 로 요청 사이에 잠깐 더 기억한다.
 
 import { extract, extractKind } from "../../extract/extract.js";
 import type { MountRoot } from "../../store/mounts.js";
@@ -23,7 +23,62 @@ export interface GoogleDriveOptions {
   root: MountRoot;
   accessToken(): Promise<string>;
   fetch?: typeof fetch;
+  /**
+   * 요청 사이에 폴더를 기억하는 곳과 그 안에서 이 계정이 쓰는 칸. 칸을 계정마다 나눠, 한 사람이 볼 수 있는
+   * 폴더가 다른 사람의 경로 풀이에 섞이지 않게 한다. 없으면 요청 안에서만 기억한다.
+   */
+  folders?: { cache: FolderCache; scope: string };
 }
+
+/**
+ * 부모 폴더 id 와 이름으로 찾은 하위 폴더를 ttlMs 동안 기억한다. 구글 드라이브는 경로를 마디마다 물어야 해서
+ * 호출마다 같은 폴더를 다시 걷는 것이 느렸다(2026-12-31 실측, 호출 중앙값 2~4초).
+ * 서버리스 인스턴스 메모리라 인스턴스끼리 나누지 않는다. 다른 인스턴스나 드라이브 앱에서 폴더를 옮기거나
+ * 지우면 ttlMs 동안 옛 위치로 풀릴 수 있다. 이 인스턴스에서 바꾼 것은 바로 지운다.
+ */
+export class FolderCache {
+  private readonly entries = new Map<string, { until: number; names: Map<string, FileMeta> }>();
+
+  constructor(
+    private readonly ttlMs = 60_000,
+    private readonly maxFolders = 5_000,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  get(scope: string, parentId: string, name: string): FileMeta | undefined {
+    const key = keyOf(scope, parentId);
+    const entry = this.entries.get(key);
+    if (!entry) return undefined;
+    if (entry.until <= this.now()) {
+      this.entries.delete(key);
+      return undefined;
+    }
+    return entry.names.get(name);
+  }
+
+  put(scope: string, parentId: string, name: string, meta: FileMeta): void {
+    if (meta.mimeType !== FOLDER) return;
+    const key = keyOf(scope, parentId);
+    let entry = this.entries.get(key);
+    if (!entry || entry.until <= this.now()) {
+      if (this.entries.size >= this.maxFolders) this.entries.clear();
+      entry = { until: this.now() + this.ttlMs, names: new Map() };
+      this.entries.set(key, entry);
+    }
+    entry.names.set(name, meta);
+  }
+
+  forget(scope: string, parentId: string): void {
+    this.entries.delete(keyOf(scope, parentId));
+  }
+
+  clear(scope: string): void {
+    const prefix = keyOf(scope, "");
+    for (const key of this.entries.keys()) if (key.startsWith(prefix)) this.entries.delete(key);
+  }
+}
+
+const keyOf = (scope: string, parentId: string) => `${scope}\n${parentId}`;
 
 /** 네이티브 문서를 읽을 때의 형식과, 쓰기를 거절하며 안내할 내보내기 형식. */
 const NATIVE: Record<string, { read: string; formats: string[] }> = {
@@ -108,9 +163,11 @@ export class GoogleDriveAdapter implements RequiredOps, Pick<OptionalOps, Implem
   private readonly root: FileMeta;
   /** 부모 id -> 이름 -> 항목. */
   private readonly cache = new Map<string, Map<string, Promise<FileMeta | undefined>>>();
+  private readonly folders?: { cache: FolderCache; scope: string };
 
   constructor(options: GoogleDriveOptions) {
     this.drive = new DriveClient(options.accessToken, options.fetch ?? ((input, init) => fetch(input, init)));
+    this.folders = options.folders;
     const { folderId, driveId } = options.root;
     this.root = { id: folderId ?? driveId ?? "root", name: "", mimeType: FOLDER, driveId };
   }
@@ -354,6 +411,7 @@ export class GoogleDriveAdapter implements RequiredOps, Pick<OptionalOps, Implem
       const restored = await this.drive.update(id, { trashed: false });
       // 루트는 별칭(`root`)으로도 캐시에 들어 있어 전부 비운다.
       this.cache.clear();
+      if (this.folders) this.folders.cache.clear(this.folders.scope);
       return this.toStat(restored);
     });
   }
@@ -475,9 +533,15 @@ export class GoogleDriveAdapter implements RequiredOps, Pick<OptionalOps, Implem
     if (!names) this.cache.set(parent.id, (names = new Map()));
     let found = names.get(name);
     if (!found) {
-      found = this.lookupName(parent, name, path);
+      const kept = this.folders?.cache.get(this.folders.scope, parent.id, name);
+      found = kept ? Promise.resolve(kept) : this.lookupName(parent, name, path);
       names.set(name, found);
-      found.catch(() => names.delete(name));
+      found.then(
+        (meta) => {
+          if (meta && !kept && this.folders) this.folders.cache.put(this.folders.scope, parent.id, name, meta);
+        },
+        () => names.delete(name),
+      );
     }
     return found;
   }
@@ -501,12 +565,19 @@ export class GoogleDriveAdapter implements RequiredOps, Pick<OptionalOps, Implem
     const count = new Map<string, number>();
     for (const e of all) count.set(nfc(e.name), (count.get(nfc(e.name)) ?? 0) + 1);
     for (const { name, meta } of all) {
-      if (meta.mimeType === FOLDER && count.get(nfc(name)) === 1) names.set(nfc(name), Promise.resolve(meta));
+      if (meta.mimeType === FOLDER && count.get(nfc(name)) === 1) {
+        names.set(nfc(name), Promise.resolve(meta));
+        this.folders?.cache.put(this.folders.scope, parent.id, nfc(name), meta);
+      }
     }
   }
 
   private forget(...parents: (string | undefined)[]): void {
-    for (const id of parents) if (id) this.cache.delete(id);
+    for (const id of parents) {
+      if (!id) continue;
+      this.cache.delete(id);
+      this.folders?.cache.forget(this.folders.scope, id);
+    }
   }
 
   /** 마지막 마디의 부모 폴더와, 있으면 그 항목. 루트 경로에는 쓰지 않는다(루트면 루트를 돌려준다). */

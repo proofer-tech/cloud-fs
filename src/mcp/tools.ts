@@ -7,9 +7,10 @@ import { createRegistry } from "../commands/index.js";
 import { child, entryJson } from "../commands/common.js";
 import { teamOf, type User } from "../mounts/context.js";
 import type { Services } from "../server/services.js";
-import { exec, type ExecResult } from "../shell/exec.js";
+import { exec, PARSERS, type ExecResult } from "../shell/exec.js";
 import { ShellFs } from "../shell/fs.js";
 import { presentOutput } from "../shell/present.js";
+import { isReadOnly } from "../shell/readonly.js";
 import { SessionBusy, type SessionState } from "../store/sessions.js";
 import { PERSONAL_WORKSPACE } from "../store/teams.js";
 import { isVfsError } from "../vfs/errors.js";
@@ -284,6 +285,12 @@ async function runFs(services: Services, caller: Caller, tool: FsTool, args: Arg
  */
 const EXEC_SECONDS = 240;
 
+/**
+ * 읽기만 하는 exec 의 한도. 줄을 서지 않으니 앞 호출을 기다리지 않지만, 클라이언트가 도구를 끊는
+ * 60초(claude.ai 커넥터에서 실측)보다 먼저 답해야 그때까지 찾은 것을 돌려줄 수 있다.
+ */
+const READ_EXEC_SECONDS = 50;
+
 interface ExecArgs {
   command: string;
   shell?: "auto" | "posix" | "cmd" | "powershell";
@@ -295,6 +302,9 @@ interface ExecArgs {
 
 async function runExec(services: Services, caller: Caller, args: ExecArgs) {
   const { user, sessionId } = caller;
+  if (isReadOnly(args.command, args.shell ?? "auto", registry, (dialect, source) => PARSERS[dialect](source))) {
+    return runReadOnlyExec(services, caller, args);
+  }
   // 앞 호출을 기다린 시간도 한도에 든다.
   const limit = { at: Date.now() + EXEC_SECONDS * 1000, seconds: EXEC_SECONDS };
   const turn = await services.sessions.exclusive(user.sub, sessionId, async (state) => {
@@ -338,6 +348,37 @@ async function runExec(services: Services, caller: Caller, args: ExecArgs) {
   );
 }
 
+/**
+ * 읽기만 하는 명령은 줄을 서지 않고 저장된 위치에서 돌린다. 위치도 워크스페이스도 바꾸지 않으니
+ * 저장할 것이 없다. 같은 세션의 쓰기와 동시에 돌 수 있고, 그때 읽는 것은 그 순간 드라이브의 내용이다.
+ */
+async function runReadOnlyExec(services: Services, caller: Caller, args: ExecArgs) {
+  const limit = { at: Date.now() + READ_EXEC_SECONDS * 1000, seconds: READ_EXEC_SECONDS };
+  const state = await services.sessions.read(caller.user.sub, caller.sessionId);
+  const at = await place(services, caller.user, state, args.workspace);
+  const shared = options(services, caller, at);
+  if (args.cwd !== undefined) {
+    const cwd = resolvePath(args.cwd, { cwd: at.cwd, home: at.home, dialect: "powershell" });
+    const stat = await new ShellFs(shared.mounts, at.workspace).stat(cwd);
+    if (stat.kind !== "dir" && stat.kind !== "symlink") {
+      return reply({ workspace: at.workspace, error: `cwd is not a folder: ${formatPath(cwd)}`, errno: "ENOTDIR" }, true);
+    }
+    shared.cwd = cwd;
+  }
+  const run = await exec(args.command, { ...shared, stdin: args.stdin, limit }, args.shell ?? "auto");
+  const out = presentOutput(run.stdout, { offset: args.offset });
+  const errors = presentOutput(new TextEncoder().encode(at.warning + run.stderr));
+  return reply({
+    workspace: run.workspace,
+    stdout: out.stdout,
+    stderr: errors.stdout + (errors.note ?? "") + (out.note ?? ""),
+    exit_code: run.exitCode,
+    cwd: formatPath(run.cwd),
+    ...(out.encoding === "base64" ? { encoding: out.encoding } : {}),
+    ...(out.nextOffset === undefined ? {} : { next_offset: out.nextOffset }),
+  });
+}
+
 async function runOntology(services: Services, caller: Caller, args: { path?: string; offset?: number; workspace?: string }) {
   const state = await services.sessions.read(caller.user.sub, caller.sessionId);
   const at = await place(services, caller.user, state, args.workspace);
@@ -374,6 +415,7 @@ export function registerTools(server: McpServer, services: Services, caller: Cal
         `${INTRO} ` +
         "Run a command line against the mounted drives, like a shell (ls, cp, grep, dir, Get-ChildItem, cfs ...). The session keeps the current directory and workspace. " +
         `A command stops after ${EXEC_SECONDS}s (exit code 124) and keeps what it already changed. ` +
+        `A line that only reads (ls, cat, grep, find, head ...; no cd, no redirect to a file) does not wait for earlier calls and stops after ${READ_EXEC_SECONDS}s with what it found so far; search a narrower folder if it does. ` +
         "If the call itself times out or the connection drops, the server may still have run it: check the result before running it again.",
       inputSchema: {
         command: z.string(),
