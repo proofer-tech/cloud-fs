@@ -14,6 +14,7 @@ const { createServices } = await import('../src/server/services.js');
 const { seal, nowSec } = await import('../src/server/crypto.js');
 const { MemoryBlobStore } = await import('../src/store/memory.js');
 const { MemoryAdapter } = await import('../src/adapters/memory/index.js');
+const { readSessionId } = await import('../src/mcp/session.js');
 
 const user = { sub: '1', email: 'me@proofer.tech' };
 const URL_ = 'https://cfs.example/mcp';
@@ -88,7 +89,8 @@ async function setup(context?: string) {
   store.seed('/_private/secret.md', { data: 'alpha secret\n' });
   store.seed('/_context-protocol/SCHEMA.md', { data: 'alpha schema\n' });
   store.seed('/docs/_index.md', { data: 'index\n' });
-  return { send, rpc, call, sh, store, services, hello, initialize };
+  const sid = () => readSessionId(session!, user.sub)!;
+  return { send, rpc, call, sh, store, services, hello, initialize, sid };
 }
 
 test('exec: stdout, stderr, exit_code, cwd 를 돌려주고 세션이 위치를 기억한다', async () => {
@@ -109,6 +111,27 @@ test('exec: stdout, stderr, exit_code, cwd 를 돌려주고 세션이 위치를 
   await s.sh('cd /g');
   await Promise.all([s.sh('cd docs'), s.sh('pushd /g/docs')]);
   assert.equal((await s.sh('pwd')).stdout, 'G:/docs\n');
+});
+
+test('exec: 읽기만 하는 줄은 앞 호출이 끝나지 않아도 돌고 위치를 저장하지 않는다', async () => {
+  const s = await setup();
+  await s.sh('cd /g/docs');
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  // 다른 호출이 차례를 쥐고 있는 동안
+  const held = s.services.sessions.exclusive(user.sub, s.sid(), async () => {
+    await gate;
+    return { result: 0 };
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const read = await s.sh('cat a.md | head -1');
+  assert.equal(read.stdout, 'alpha\n');
+  assert.equal(read.cwd, 'G:/docs');
+  release();
+  await held;
+  // 쓰기 줄은 여전히 차례를 지켜 위치를 남긴다.
+  await s.sh('cd /g');
+  assert.equal((await s.sh('pwd')).stdout, 'G:/\n');
 });
 
 test('fs_*: 기본 연산마다 도구가 있고 fs_write 는 if_version 을 받는다', async () => {

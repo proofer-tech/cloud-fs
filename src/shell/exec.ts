@@ -72,7 +72,7 @@ interface Run {
   stoppedAt?: string;
 }
 
-const PARSERS: Record<Dialect, (source: string) => Script> = {
+export const PARSERS: Record<Dialect, (source: string) => Script> = {
   posix: parsePosix,
   cmd: parseCmd,
   powershell: parsePowerShell,

@@ -1,6 +1,6 @@
 // 서버가 쓰는 저장소, 제공자, 동작 층을 한 곳에서 만든다. MCP 도구와 명령은 여기 것을 쓴다.
 
-import { GoogleDriveAdapter } from "../adapters/gdrive/index.js";
+import { FolderCache, GoogleDriveAdapter } from "../adapters/gdrive/index.js";
 import { OneDriveAdapter } from "../adapters/onedrive/index.js";
 import type { MountDeps, User } from "../mounts/context.js";
 import { userControl } from "../mounts/control.js";
@@ -20,8 +20,10 @@ export function createServices(blobs: BlobStore, overrides: Partial<Pick<MountDe
   const teams = new TeamStore(blobs);
   const trash = new TrashStore(blobs);
   // hidePrivate 는 마운트 표가 어댑터를 감싸 적용하므로(vfs/private.ts) 넘기지 않는다.
+  // 인스턴스가 살아 있는 동안 요청 사이에 폴더 위치를 60초 기억한다.
+  const folders = new FolderCache();
   const adapters: Adapters = overrides.adapters ?? {
-    gdrive: ({ root, accessToken }) => new GoogleDriveAdapter({ root, accessToken }),
+    gdrive: ({ root, accessToken, account }) => new GoogleDriveAdapter({ root, accessToken, folders: { cache: folders, scope: account } }),
     onedrive: ({ root, accessToken }) => new OneDriveAdapter({ root, accessToken, trash }),
   };
   const deps: MountDeps = {

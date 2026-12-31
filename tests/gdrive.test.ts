@@ -5,7 +5,7 @@ import { test } from 'node:test';
 
 import { strToU8, zipSync } from 'fflate';
 
-import { GoogleDriveAdapter } from '../src/adapters/gdrive/index.js';
+import { FolderCache, GoogleDriveAdapter } from '../src/adapters/gdrive/index.js';
 import { staticMounts, ShellFs } from '../src/shell/fs.js';
 import { isVfsError } from '../src/vfs/errors.js';
 import { resolvePath } from '../src/vfs/path.js';
@@ -701,4 +701,43 @@ test('재귀 탐색은 폴더마다 목록 요청 하나만 쓴다', async () =>
   await fs.readdir('/a/b');
   await fs.readdir('/a/c');
   assert.equal(drive.calls.length - before, 2);
+});
+
+test('폴더 위치는 요청 사이에 ttl 동안 기억하고 계정마다 나눈다', async () => {
+  const drive = new FakeDrive();
+  const a = drive.add('a', FOLDER);
+  const b = drive.add('b', FOLDER, a.id);
+  drive.add('f.md', 'text/markdown', b.id, { text: 'x' });
+  let now = 0;
+  const cache = new FolderCache(60_000, 100, () => now);
+  const open = (scope: string) =>
+    new GoogleDriveAdapter({ root: { name: 'My Drive' }, accessToken: async () => 'token', fetch: drive.fetch, folders: { cache, scope } });
+  const lists = () => drive.calls.filter((c) => c.url.searchParams.has('q')).length;
+
+  assert.equal(text(await open('gdrive:u1').read('/a/b/f.md')), 'x');
+  const first = lists();
+  // 새 요청(새 인스턴스)도 a, b 는 다시 묻지 않고 파일 이름만 묻는다.
+  assert.equal(text(await open('gdrive:u1').read('/a/b/f.md')), 'x');
+  assert.equal(lists() - first, 1);
+  // 다른 계정은 따로 찾는다.
+  const second = lists();
+  await open('gdrive:u2').read('/a/b/f.md');
+  assert.equal(lists() - second, 3);
+  // ttl 이 지나면 다시 찾는다.
+  now = 61_000;
+  const third = lists();
+  await open('gdrive:u1').read('/a/b/f.md');
+  assert.equal(lists() - third, 3);
+});
+
+test('이 인스턴스에서 옮긴 폴더는 요청 사이 캐시에서도 지운다', async () => {
+  const drive = new FakeDrive();
+  drive.add('a', FOLDER);
+  const cache = new FolderCache();
+  const open = () =>
+    new GoogleDriveAdapter({ root: { name: 'My Drive' }, accessToken: async () => 'token', fetch: drive.fetch, folders: { cache, scope: 's' } });
+  await open().stat('/a');
+  await open().rename('/a', '/b');
+  await assert.rejects(open().stat('/a'), code('ENOENT'));
+  assert.equal((await open().stat('/b')).kind, 'dir');
 });

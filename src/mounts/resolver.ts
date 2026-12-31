@@ -25,6 +25,8 @@ export interface AdapterContext {
   hidePrivate: boolean;
   /** 부를 때마다 살아 있는 access token 을 준다. 연결이 끊겼으면 LoginRequired. */
   accessToken(): Promise<string>;
+  /** 이 어댑터가 드라이브에 붙는 계정. 요청 사이 캐시를 계정마다 나누는 데 쓴다. */
+  account: string;
 }
 
 /** 어댑터가 서비스마다 하나씩 넣는다. */
@@ -131,6 +133,7 @@ export class UserMountTable implements Mounts {
     const ops = factory({
       root: mount.root,
       hidePrivate: mount.hidePrivate,
+      account: `${mount.service}:${account}`,
       accessToken: async () => {
         const tokens = await this.tokensFor(mount.service, account);
         if (!tokens) throw relogin();
