@@ -36,7 +36,7 @@ function list(name: string): string[] {
 
 export function configProblems(): string[] {
   const p: string[] = [];
-  if (!env('PUBLIC_BASE_URL')) p.push('PUBLIC_BASE_URL is not set (e.g. https://cloud-fs.proofer.tech)');
+  if (!env('PUBLIC_BASE_URL')) p.push('PUBLIC_BASE_URL is not set (e.g. https://cloud-fs.example.com)');
   if (!env('GOOGLE_CLIENT_ID')) p.push('GOOGLE_CLIENT_ID is not set');
   if (!env('GOOGLE_CLIENT_SECRET')) p.push('GOOGLE_CLIENT_SECRET is not set');
   if ((env('TOKEN_SECRET')?.length ?? 0) < 32) p.push('TOKEN_SECRET must be set (32 characters or more)');
